@@ -214,12 +214,19 @@ describe('Flick MCP server', () => {
       assert.ok(drawTool);
       assert.match(drawTool.description, /click-through/);
       assert.match(drawTool.description, /fill/);
+      assert.match(drawTool.description, /path/);
+      assert.match(drawTool.description, /animateMs/);
       assert.deepEqual(drawTool.inputSchema.properties.op.enum, ['draw', 'clear']);
       assert.equal(drawTool.inputSchema.properties.ttlMs.maximum, 60000);
       assert.equal(drawTool.inputSchema.properties.fill.type, 'string');
       assert.equal(drawTool.inputSchema.properties.stroke.type, 'string');
+      assert.equal(drawTool.inputSchema.properties.animateMs.type, 'number');
       assert.equal(drawTool.inputSchema.properties.shapes.items.properties.fill.type, 'string');
       assert.equal(drawTool.inputSchema.properties.shapes.items.properties.stroke.type, 'string');
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.points.type, 'array');
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.points.maxItems, 2000);
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.smooth.type, 'boolean');
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.animateMs.type, 'number');
       assert.deepEqual(drawTool.inputSchema.properties.shapes.items.properties.type.enum, [
         'text',
         'rect',
@@ -227,6 +234,7 @@ describe('Flick MCP server', () => {
         'ellipse',
         'arrow',
         'line',
+        'path',
       ]);
     } finally {
       await client.close();
@@ -393,7 +401,7 @@ describe('Flick MCP server', () => {
       assert.equal(resumeRes.result.isError, false);
       assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
 
-      // 7. flick_draw（draw 含 fill/stroke + clear 按 id + clear 全部 + 参数校验）
+      // 7. flick_draw（draw 含 fill/stroke/path/points/animateMs + clear 按 id + clear 全部 + 参数校验）
       const drawRes = await client.request('tools/call', {
         name: 'flick_draw',
         arguments: {
@@ -404,10 +412,23 @@ describe('Flick MCP server', () => {
           stroke: '#1d4ed8',
           fill: 'rgba(37,99,235,0.25)',
           strokeWidth: 4,
+          animateMs: 600,
           shapes: [
             { type: 'rect', x: 100, y: 120, width: 160, height: 60, fill: '#22c55e', stroke: '#ef4444' },
             { type: 'circle', cx: 300, cy: 150, r: 20, fill: '#ef4444' },
             { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
+            {
+              type: 'path',
+              points: [
+                { x: 120, y: 200 },
+                { x: 180, y: 240 },
+                { x: 260, y: 210 },
+              ],
+              strokeWidth: 5,
+              color: '#ef4444',
+              smooth: true,
+              animateMs: 800,
+            },
           ],
         },
       });
@@ -421,10 +442,23 @@ describe('Flick MCP server', () => {
         stroke: '#1d4ed8',
         fill: 'rgba(37,99,235,0.25)',
         strokeWidth: 4,
+        animateMs: 600,
         shapes: [
           { type: 'rect', x: 100, y: 120, width: 160, height: 60, fill: '#22c55e', stroke: '#ef4444' },
           { type: 'circle', cx: 300, cy: 150, r: 20, fill: '#ef4444' },
           { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
+          {
+            type: 'path',
+            points: [
+              { x: 120, y: 200 },
+              { x: 180, y: 240 },
+              { x: 260, y: 210 },
+            ],
+            strokeWidth: 5,
+            color: '#ef4444',
+            smooth: true,
+            animateMs: 800,
+          },
         ],
       });
 

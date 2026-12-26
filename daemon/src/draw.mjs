@@ -1,6 +1,7 @@
 // 屏幕标注 overlay 模块：复用 indicator 透明分层窗口（click-through、不抢焦点），
-// 支持 text / rect / circle / ellipse / arrow / line 屏幕绝对坐标标注、TTL 自动消失、最多 20 组淘汰最旧、
-// 用户介入退让（yielding）全清与 Esc 急停清除；日志只记类型/坐标/文字长度，绝不记原文。
+// 支持 text / rect / circle / ellipse / arrow / line / path 屏幕绝对坐标标注、
+// TTL 自动消失、最多 20 组淘汰最旧、用户介入退让（yielding）全清与 Esc 急停清除；
+// 日志只记类型/坐标/文字长度/点数，绝不记原文。
 
 import crypto from 'node:crypto';
 import { OVERLAY_EX_STYLE } from './indicator.mjs';
@@ -9,6 +10,10 @@ export const DEFAULT_DRAW_TTL_MS = 5000;
 export const MAX_DRAW_TTL_MS = 60000;
 export const MAX_DRAW_GROUPS = 20;
 export const MAX_SHAPES_PER_GROUP = 100;
+export const MAX_PATH_POINTS = 2000;
+export const MAX_DRAW_ANIMATE_MS = 60000;
+export const DRAW_ANIMATE_FPS = 30;
+export const DRAW_ANIMATE_FRAME_MS = Math.round(1000 / DRAW_ANIMATE_FPS);
 export const MAX_DRAW_ID_LENGTH = 64;
 export const MAX_DRAW_CANVAS_DIM = 4096;
 
@@ -30,6 +35,7 @@ export const DRAW_SHAPE_TYPES = Object.freeze([
   'ellipse',
   'arrow',
   'line',
+  'path',
 ]);
 
 const DRAW_SHAPE_TYPE_SET = new Set(DRAW_SHAPE_TYPES);
@@ -271,6 +277,161 @@ function parseFontSize(raw, fallback = DEFAULT_DRAW_FONT_SIZE) {
     throw new DrawValidationError('fontSize 必须为正数');
   }
   return Math.max(MIN_DRAW_FONT_SIZE, Math.min(MAX_DRAW_FONT_SIZE, Math.round(raw)));
+}
+
+function parseAnimateMs(raw, fallback = 0, label = 'animateMs') {
+  if (raw === undefined || raw === null) return fallback;
+  if (!isFiniteNum(raw) || raw < 0) {
+    throw new DrawValidationError(`${label} 必须为非负数（毫秒）`);
+  }
+  if (raw === 0) return 0;
+  return Math.max(1, Math.min(MAX_DRAW_ANIMATE_MS, Math.round(raw)));
+}
+
+function deduplicatePathPoints(points) {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  const out = [{ x: points[0].x, y: points[0].y }];
+  for (let i = 1; i < points.length; i++) {
+    const prev = out[out.length - 1];
+    const curr = points[i];
+    if (Math.hypot(curr.x - prev.x, curr.y - prev.y) >= 1e-6) {
+      out.push({ x: curr.x, y: curr.y });
+    }
+  }
+  return out;
+}
+
+/**
+ * 纯函数：对路径点列进行向心 Catmull-Rom 样条拟合（alpha = 0.5，无尖点、不过冲）。
+ * 当去重后点数 < 3 时直接返回去重点列。
+ */
+export function fitCatmullRomPath(points, { maxTotalSegments = 8000 } = {}) {
+  const clean = deduplicatePathPoints(points);
+  if (clean.length < 3) return clean;
+
+  const n = clean.length;
+  const segCount = n - 1;
+  const maxStepsPerSeg = Math.max(1, Math.min(32, Math.floor(maxTotalSegments / segCount)));
+
+  const first = clean[0];
+  const second = clean[1];
+  const prevLast = clean[n - 2];
+  const last = clean[n - 1];
+  const ext = [
+    { x: 2 * first.x - second.x, y: 2 * first.y - second.y },
+    ...clean,
+    { x: 2 * last.x - prevLast.x, y: 2 * last.y - prevLast.y },
+  ];
+
+  const sampled = [{ x: clean[0].x, y: clean[0].y }];
+  for (let i = 0; i < segCount; i++) {
+    const p0 = ext[i];
+    const p1 = ext[i + 1];
+    const p2 = ext[i + 2];
+    const p3 = ext[i + 3];
+
+    const d01 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    const d12 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const d23 = Math.hypot(p3.x - p2.x, p3.y - p2.y);
+
+    const t0 = 0;
+    const t1 = t0 + Math.max(1e-4, Math.sqrt(d01));
+    const t2 = t1 + Math.max(1e-4, Math.sqrt(d12));
+    const t3 = t2 + Math.max(1e-4, Math.sqrt(d23));
+
+    const targetSteps = d12 > 1 ? Math.max(2, Math.ceil(d12 / 4)) : 1;
+    const steps = Math.max(1, Math.min(maxStepsPerSeg, targetSteps));
+
+    for (let s = 1; s < steps; s++) {
+      const t = t1 + ((t2 - t1) * s) / steps;
+      const w01a = (t1 - t) / (t1 - t0);
+      const w01b = (t - t0) / (t1 - t0);
+      const a1x = w01a * p0.x + w01b * p1.x;
+      const a1y = w01a * p0.y + w01b * p1.y;
+
+      const w12a = (t2 - t) / (t2 - t1);
+      const w12b = (t - t1) / (t2 - t1);
+      const a2x = w12a * p1.x + w12b * p2.x;
+      const a2y = w12a * p1.y + w12b * p2.y;
+
+      const w23a = (t3 - t) / (t3 - t2);
+      const w23b = (t - t2) / (t3 - t2);
+      const a3x = w23a * p2.x + w23b * p3.x;
+      const a3y = w23a * p2.y + w23b * p3.y;
+
+      const w02a = (t2 - t) / (t2 - t0);
+      const w02b = (t - t0) / (t2 - t0);
+      const b1x = w02a * a1x + w02b * a2x;
+      const b1y = w02a * a1y + w02b * a2y;
+
+      const w13a = (t3 - t) / (t3 - t1);
+      const w13b = (t - t1) / (t3 - t1);
+      const b2x = w13a * a2x + w13b * a3x;
+      const b2y = w13a * a2y + w13b * a3y;
+
+      const cx = w12a * b1x + w12b * b2x;
+      const cy = w12a * b1y + w12b * b2y;
+      sampled.push({ x: cx, y: cy });
+    }
+    sampled.push({ x: p2.x, y: p2.y });
+  }
+
+  return sampled;
+}
+
+function computePathCumLengths(points) {
+  const n = points.length;
+  const cum = new Float64Array(n);
+  let total = 0;
+  for (let i = 1; i < n; i++) {
+    total += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    cum[i] = total;
+  }
+  return { cumLengths: cum, totalLength: total };
+}
+
+/**
+ * 纯函数：按弧长进度 progress (0..1) 截取路径前缀点列（末段精确线性插值），用于动画逐帧生长。
+ */
+export function slicePathByProgress(points, cumLengths, totalLength, progress) {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  if (progress >= 1 || points.length === 1 || totalLength <= 0) {
+    return points;
+  }
+  if (progress <= 0) {
+    return [points[0]];
+  }
+
+  const targetLen = totalLength * progress;
+  // 二分查找最后一个 cumLengths[lo] <= targetLen 的索引
+  let lo = 0;
+  let hi = points.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cumLengths[mid] <= targetLen) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const out = points.slice(0, lo + 1);
+  if (lo + 1 < points.length) {
+    const segStart = cumLengths[lo];
+    const segLen = cumLengths[lo + 1] - segStart;
+    if (segLen > 1e-9) {
+      const u = Math.max(0, Math.min(1, (targetLen - segStart) / segLen));
+      if (u > 1e-6) {
+        const a = points[lo];
+        const b = points[lo + 1];
+        out.push({
+          x: a.x + (b.x - a.x) * u,
+          y: a.y + (b.y - a.y) * u,
+        });
+      }
+    }
+  }
+  return out;
 }
 
 function parseRectPadding(raw, label = 'padding') {
@@ -584,6 +745,63 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     };
   }
 
+  if (type === 'path') {
+    if (!Array.isArray(shape.points) || shape.points.length === 0) {
+      throw new DrawValidationError(`第 ${index} 个 path 图形需要非空 points 点列`, { index });
+    }
+    if (shape.points.length > MAX_PATH_POINTS) {
+      throw new DrawValidationError(
+        `第 ${index} 个 path 图形点数超出上限（最多 ${MAX_PATH_POINTS} 点，当前 ${shape.points.length} 点）`,
+        { index, pointCount: shape.points.length, maxPoints: MAX_PATH_POINTS }
+      );
+    }
+    const points = new Array(shape.points.length);
+    for (let i = 0; i < shape.points.length; i++) {
+      const pt = shape.points[i];
+      if (!pt || typeof pt !== 'object' || Array.isArray(pt) || !isFiniteNum(pt.x) || !isFiniteNum(pt.y)) {
+        throw new DrawValidationError(
+          `第 ${index} 个 path 图形第 ${i} 个点缺少有效 x/y 坐标`,
+          { index, pointIndex: i }
+        );
+      }
+      points[i] = { x: pt.x, y: pt.y };
+    }
+
+    if (shape.smooth !== undefined && typeof shape.smooth !== 'boolean') {
+      throw new DrawValidationError(`第 ${index} 个 path 图形 smooth 必须为布尔值`, { index });
+    }
+    const smooth = shape.smooth !== false;
+    const animateMs = parseAnimateMs(
+      shape.animateMs,
+      defaults.animateMs ?? 0,
+      `第 ${index} 个 path 图形 animateMs`
+    );
+
+    const parsedPathColor = parseDrawColor(
+      shape.stroke !== undefined ? shape.stroke : shape.color,
+      {
+        fallbackRgb: defaults.strokeColor?.colorRgb ?? defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+        fallbackAlpha: defaults.strokeColor?.alpha ?? defaults.alpha ?? DEFAULT_DRAW_ALPHA,
+      }
+    );
+
+    const sampledPoints = smooth ? fitCatmullRomPath(points) : deduplicatePathPoints(points);
+    const { cumLengths, totalLength } = computePathCumLengths(sampledPoints);
+
+    return {
+      type: 'path',
+      points,
+      sampledPoints,
+      cumLengths,
+      totalLength,
+      smooth,
+      animateMs,
+      strokeWidth,
+      colorRgb: parsedPathColor.colorRgb,
+      alpha: parsedPathColor.alpha,
+    };
+  }
+
   // arrow / line
   const parsedLineColor = parseDrawColor(
     shape.stroke !== undefined ? shape.stroke : shape.color,
@@ -667,6 +885,7 @@ export function validateDrawRequest(body, { measureText = null } = {}) {
     DEFAULT_DRAW_STROKE_WIDTH,
     'strokeWidth'
   );
+  const groupAnimateMs = parseAnimateMs(body.animateMs, 0, 'animateMs');
 
   if (!Array.isArray(body.shapes) || body.shapes.length === 0) {
     throw new DrawValidationError('shapes 必须为非空数组');
@@ -685,13 +904,22 @@ export function validateDrawRequest(body, { measureText = null } = {}) {
       strokeExplicit: groupStrokeExplicit,
       fillColor: groupFillColor,
       strokeWidth: groupStrokeWidth,
+      animateMs: groupAnimateMs,
       measureText,
     })
   );
 
+  let effectiveAnimateMs = 0;
+  for (const s of shapes) {
+    if (s.type === 'path' && s.animateMs > effectiveAnimateMs) {
+      effectiveAnimateMs = s.animateMs;
+    }
+  }
+
   return {
     id,
     ttlMs,
+    animateMs: effectiveAnimateMs,
     shapes,
   };
 }
@@ -737,6 +965,19 @@ export function summarizeDrawShape(shape) {
       y1: shape.y1,
       x2: shape.x2,
       y2: shape.y2,
+    };
+  }
+  if (shape.type === 'path') {
+    const pts = Array.isArray(shape.points) ? shape.points : [];
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+    return {
+      type: 'path',
+      pointCount: pts.length,
+      smooth: shape.smooth !== false,
+      ...(first ? { startX: first.x, startY: first.y } : {}),
+      ...(last ? { endX: last.x, endY: last.y } : {}),
+      ...(shape.animateMs > 0 ? { animateMs: shape.animateMs } : {}),
     };
   }
   return { type: String(shape.type ?? 'unknown') };
@@ -797,6 +1038,31 @@ export function computeShapeBounds(shape) {
       top: Math.floor(Math.min(shape.y1, shape.y2) - pad),
       right: Math.ceil(Math.max(shape.x1, shape.x2) + pad),
       bottom: Math.ceil(Math.max(shape.y1, shape.y2) + pad),
+    };
+  }
+  if (shape.type === 'path') {
+    const pts =
+      Array.isArray(shape.sampledPoints) && shape.sampledPoints.length > 0
+        ? shape.sampledPoints
+        : shape.points;
+    if (!Array.isArray(pts) || pts.length === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+    return {
+      left: Math.floor(minX - pad),
+      top: Math.floor(minY - pad),
+      right: Math.ceil(maxX + pad),
+      bottom: Math.ceil(maxY + pad),
     };
   }
   if (shape.type === 'arrow') {
@@ -1340,6 +1606,144 @@ function drawLineOnBuffer(buf, width, height, shape, ox, oy) {
 }
 
 /**
+ * 栅格化铅笔路径：
+ * - 基于分段胶囊最小距离（最大覆盖率掩码）实现精确圆头、圆角连接与 1px 抗锯齿；
+ * - 整条路径统一合并到局部覆盖率缓冲后单次预乘混合，避免半透明节点叠加发暗。
+ */
+function drawPathOnBuffer(buf, width, height, shape, ox, oy) {
+  const basePts =
+    Array.isArray(shape.sampledPoints) && shape.sampledPoints.length > 0
+      ? shape.sampledPoints
+      : shape.points;
+  if (!Array.isArray(basePts) || basePts.length === 0) return;
+
+  let pts = basePts;
+  if (isFiniteNum(shape.progress) && shape.progress < 1) {
+    let cumLengths = shape.cumLengths;
+    let totalLength = shape.totalLength;
+    if (!cumLengths || cumLengths.length !== basePts.length || !isFiniteNum(totalLength)) {
+      const computed = computePathCumLengths(basePts);
+      cumLengths = computed.cumLengths;
+      totalLength = computed.totalLength;
+    }
+    pts = slicePathByProgress(basePts, cumLengths, totalLength, shape.progress);
+  }
+  if (pts.length === 0) return;
+
+  const stroke = shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH;
+  const half = stroke / 2;
+  const outerR = half + 0.5;
+  const outerR2 = outerR * outerR;
+  const innerR = Math.max(0, half - 0.5);
+  const innerR2 = innerR * innerR;
+  const pad = outerR + 1;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const lx = pts[i].x - ox;
+    const ly = pts[i].y - oy;
+    if (lx < minX) minX = lx;
+    if (lx > maxX) maxX = lx;
+    if (ly < minY) minY = ly;
+    if (ly > maxY) maxY = ly;
+  }
+
+  const x0 = Math.max(0, Math.floor(minX - pad));
+  const x1 = Math.min(width - 1, Math.ceil(maxX + pad));
+  const y0 = Math.max(0, Math.floor(minY - pad));
+  const y1 = Math.min(height - 1, Math.ceil(maxY + pad));
+  if (x0 > x1 || y0 > y1) return;
+
+  const covW = x1 - x0 + 1;
+  const covH = y1 - y0 + 1;
+  const covMask = new Uint8Array(covW * covH);
+
+  const stampSegment = (ax, ay, bx, by) => {
+    const sMinX = Math.max(x0, Math.floor(Math.min(ax, bx) - pad));
+    const sMaxX = Math.min(x1, Math.ceil(Math.max(ax, bx) + pad));
+    const sMinY = Math.max(y0, Math.floor(Math.min(ay, by) - pad));
+    const sMaxY = Math.min(y1, Math.ceil(Math.max(ay, by) + pad));
+    if (sMinX > sMaxX || sMinY > sMaxY) return;
+
+    const vx = bx - ax;
+    const vy = by - ay;
+    const lenSq = vx * vx + vy * vy;
+    const len = lenSq > 1e-9 ? Math.sqrt(lenSq) : 0;
+    const absVy = Math.abs(vy);
+
+    for (let y = sMinY; y <= sMaxY; y++) {
+      const py = y + 0.5;
+      let rowMinX = sMinX;
+      let rowMaxX = sMaxX;
+      if (len > 0 && absVy > 1e-4) {
+        const xCenter = ax + ((py - ay) * vx) / vy;
+        const bandX = (pad * len) / absVy + 1.5;
+        rowMinX = Math.max(sMinX, Math.floor(xCenter - bandX));
+        rowMaxX = Math.min(sMaxX, Math.ceil(xCenter + bandX));
+      }
+      const rowOff = (y - y0) * covW - x0;
+      for (let x = rowMinX; x <= rowMaxX; x++) {
+        const idx = rowOff + x;
+        if (covMask[idx] === 255) continue;
+        const px = x + 0.5;
+        let distSq;
+        if (lenSq <= 1e-9) {
+          const dx = px - ax;
+          const dy = py - ay;
+          distSq = dx * dx + dy * dy;
+        } else {
+          let t = ((px - ax) * vx + (py - ay) * vy) / lenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+          const dx = px - (ax + t * vx);
+          const dy = py - (ay + t * vy);
+          distSq = dx * dx + dy * dy;
+        }
+        if (distSq >= outerR2) continue;
+        let covByte;
+        if (distSq <= innerR2) {
+          covByte = 255;
+        } else {
+          const cov = outerR - Math.sqrt(distSq);
+          covByte = cov >= 1 ? 255 : cov <= 0 ? 0 : Math.round(cov * 255);
+        }
+        if (covByte > covMask[idx]) {
+          covMask[idx] = covByte;
+        }
+      }
+    }
+  };
+
+  if (pts.length === 1) {
+    const px = pts[0].x - ox;
+    const py = pts[0].y - oy;
+    stampSegment(px, py, px, py);
+  } else {
+    for (let i = 0; i < pts.length - 1; i++) {
+      stampSegment(pts[i].x - ox, pts[i].y - oy, pts[i + 1].x - ox, pts[i + 1].y - oy);
+    }
+  }
+
+  const cr = shape.colorRgb[0] / 255;
+  const cg = shape.colorRgb[1] / 255;
+  const cb = shape.colorRgb[2] / 255;
+  const baseA = (shape.alpha ?? DEFAULT_DRAW_ALPHA) / 255;
+
+  for (let cy = 0; cy < covH; cy++) {
+    const rowOff = cy * covW;
+    const py = y0 + cy;
+    for (let cx = 0; cx < covW; cx++) {
+      const m = covMask[rowOff + cx];
+      if (m === 0) continue;
+      blendPixelPremulBGRA(buf, width, height, x0 + cx, py, cr, cg, cb, (m / 255) * baseA);
+    }
+  }
+}
+
+/**
  * 计算点到实心三角形的有符号距离（内部为负，外部为正）。
  */
 function signedDistanceToTriangle(px, py, p0x, p0y, p1x, p1y, p2x, p2y) {
@@ -1571,6 +1975,8 @@ export function buildDrawPixelsBGRA({
       drawEllipseOnBuffer(buf, width, height, shape, ox, oy);
     } else if (shape.type === 'line') {
       drawLineOnBuffer(buf, width, height, shape, ox, oy);
+    } else if (shape.type === 'path') {
+      drawPathOnBuffer(buf, width, height, shape, ox, oy);
     } else if (shape.type === 'arrow') {
       drawArrowOnBuffer(buf, width, height, shape, ox, oy);
     } else if (shape.type === 'text') {
@@ -1598,12 +2004,14 @@ export function createDrawManager({
   safety = null,
   logger = console,
   maxGroups = MAX_DRAW_GROUPS,
+  animateFrameMs = DRAW_ANIMATE_FRAME_MS,
   setTimeoutFn = setTimeout,
   clearTimeoutFn = clearTimeout,
   nowFn = () => Date.now(),
 } = {}) {
   const groupLimit = Math.max(1, Math.floor(maxGroups));
-  const groups = new Map(); // id -> { id, shapes, ttlMs, createdAtMs, expiresAtMs, timer }
+  const frameIntervalMs = Math.max(1, Math.round(Number(animateFrameMs) || DRAW_ANIMATE_FRAME_MS));
+  const groups = new Map(); // id -> { id, shapes, ttlMs, animateMs, createdAtMs, expiresAtMs, animating, animElapsedMs, animTimer, timer }
   let drawHwnd = 0;
   let disposed = false;
   let unsubscribeIndicator = null;
@@ -1666,7 +2074,12 @@ export function createDrawManager({
     const all = [];
     for (const group of groups.values()) {
       for (const shape of group.shapes) {
-        all.push(shape);
+        if (shape.type === 'path' && shape.animateMs > 0 && group.animating) {
+          const progress = Math.max(0, Math.min(1, group.animElapsedMs / shape.animateMs));
+          all.push({ ...shape, progress });
+        } else {
+          all.push(shape);
+        }
       }
     }
     return all;
@@ -1719,12 +2132,79 @@ export function createDrawManager({
   function removeGroupInternal(id) {
     const group = groups.get(id);
     if (!group) return false;
+    if (group.animTimer !== null) {
+      clearTimeoutFn(group.animTimer);
+      group.animTimer = null;
+    }
     if (group.timer !== null) {
       clearTimeoutFn(group.timer);
       group.timer = null;
     }
+    group.animating = false;
     groups.delete(id);
     return true;
+  }
+
+  function scheduleGroupTtlTimer(entry) {
+    if (disposed || groups.get(entry.id) !== entry) return;
+    if (entry.timer !== null) {
+      clearTimeoutFn(entry.timer);
+      entry.timer = null;
+    }
+    const timer = setTimeoutFn(() => {
+      entry.timer = null;
+      if (disposed) return;
+      if (groups.get(entry.id) !== entry) return;
+      groups.delete(entry.id);
+      syncOverlay();
+    }, entry.ttlMs);
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    entry.timer = timer;
+  }
+
+  function scheduleGroupAnimationFrame(entry) {
+    if (disposed || groups.get(entry.id) !== entry || !entry.animating) return;
+    const remaining = entry.animateMs - entry.animElapsedMs;
+    if (remaining <= 0) {
+      entry.animating = false;
+      entry.animElapsedMs = entry.animateMs;
+      syncOverlay();
+      scheduleGroupTtlTimer(entry);
+      return;
+    }
+    let delay = Math.min(frameIntervalMs, remaining);
+    if (remaining - delay > 0 && remaining - delay < 8) {
+      delay = remaining;
+    }
+    delay = Math.max(1, Math.round(delay));
+    const targetElapsed = entry.animElapsedMs + delay;
+    const animTimer = setTimeoutFn(() => {
+      entry.animTimer = null;
+      if (disposed) return;
+      if (groups.get(entry.id) !== entry) return;
+      if (safety?.isStopped?.()) {
+        removeGroupInternal(entry.id);
+        syncOverlay();
+        return;
+      }
+      const wallElapsed = Math.max(0, nowFn() - entry.createdAtMs);
+      entry.animElapsedMs = Math.min(entry.animateMs, Math.max(wallElapsed, targetElapsed));
+      if (entry.animElapsedMs >= entry.animateMs) {
+        entry.animating = false;
+        entry.animElapsedMs = entry.animateMs;
+        syncOverlay();
+        scheduleGroupTtlTimer(entry);
+      } else {
+        syncOverlay();
+        scheduleGroupAnimationFrame(entry);
+      }
+    }, delay);
+    if (animTimer && typeof animTimer.unref === 'function') {
+      animTimer.unref();
+    }
+    entry.animTimer = animTimer;
   }
 
   function clearInternal({ id = null, reason = 'api_clear', log = true } = {}) {
@@ -1853,28 +2333,28 @@ export function createDrawManager({
       }
 
       const createdAtMs = nowFn();
-      const expiresAtMs = createdAtMs + validated.ttlMs;
+      const groupAnimateMs = validated.animateMs ?? 0;
+      // ttlMs 从动画完成后起算（总驻留时长 = animateMs + ttlMs）
+      const expiresAtMs = createdAtMs + groupAnimateMs + validated.ttlMs;
       const entry = {
         id,
         shapes: validated.shapes,
         ttlMs: validated.ttlMs,
+        animateMs: groupAnimateMs,
         createdAtMs,
         expiresAtMs,
+        animating: groupAnimateMs > 0,
+        animElapsedMs: 0,
+        animTimer: null,
         timer: null,
       };
 
-      const timer = setTimeoutFn(() => {
-        entry.timer = null;
-        if (disposed) return;
-        if (groups.get(id) !== entry) return;
-        groups.delete(id);
-        syncOverlay();
-      }, validated.ttlMs);
-      if (timer && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-      entry.timer = timer;
       groups.set(id, entry);
+      if (entry.animating) {
+        scheduleGroupAnimationFrame(entry);
+      } else {
+        scheduleGroupTtlTimer(entry);
+      }
 
       // 更新控制者身份头与被控提示（确保用户输入退让轮询处于激活状态）
       if (controller !== undefined) {
@@ -1933,11 +2413,12 @@ export function createDrawManager({
         }
       }
 
-      // 审计日志只记类型/坐标/文字长度，绝不记原文
+      // 审计日志只记类型/坐标/文字长度/点数，绝不记原文
       safety?.logAction?.({
         tool: 'draw',
         id,
         ttlMs: validated.ttlMs,
+        ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
         shapeCount: validated.shapes.length,
         shapes: validated.shapes.map(summarizeDrawShape),
         evictedCount: evictedIds.length,
@@ -1951,6 +2432,7 @@ export function createDrawManager({
           ok: true,
           id,
           ttlMs: validated.ttlMs,
+          ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
           expiresAt: new Date(expiresAtMs).toISOString(),
           shapeCount: validated.shapes.length,
           activeCount: groups.size,
@@ -1973,6 +2455,8 @@ export function createDrawManager({
       return Array.from(groups.values()).map((g) => ({
         id: g.id,
         ttlMs: g.ttlMs,
+        animateMs: g.animateMs,
+        animating: g.animating,
         createdAtMs: g.createdAtMs,
         expiresAtMs: g.expiresAtMs,
         shapes: g.shapes,
@@ -1994,10 +2478,15 @@ export function createDrawManager({
         indicator.setExternalOverlayChecker(null);
       }
       for (const group of groups.values()) {
+        if (group.animTimer !== null) {
+          clearTimeoutFn(group.animTimer);
+          group.animTimer = null;
+        }
         if (group.timer !== null) {
           clearTimeoutFn(group.timer);
           group.timer = null;
         }
+        group.animating = false;
       }
       groups.clear();
       if (drawHwnd && native && typeof native.destroyOverlayWindow === 'function') {

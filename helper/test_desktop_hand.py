@@ -760,11 +760,23 @@ class DesktopHandClientTests(unittest.TestCase):
         self.assertEqual(clr_req["body"], {"id": "hint_1"})
         self.assertEqual(clr_req["controller"], "muse")
 
-        # 模块级 draw / clear_draw（含 fill + 自定义身份头 + 全清）
+        # 模块级 draw / clear_draw（含 fill + path/points/animate_ms + 自定义身份头 + 全清）
+        path_shape = {
+            "type": "path",
+            "points": [{"x": 100, "y": 120}, {"x": 160, "y": 180}, {"x": 240, "y": 140}],
+            "strokeWidth": 4,
+            "color": "#ef4444",
+            "smooth": True,
+            "animateMs": 700,
+        }
         mod_draw = dh.draw(
-            [{"type": "circle", "cx": 200, "cy": 200, "rx": 30, "ry": 30, "fill": "#ef4444"}],
+            [
+                {"type": "circle", "cx": 200, "cy": 200, "rx": 30, "ry": 30, "fill": "#ef4444"},
+                path_shape,
+            ],
             fill="#ef4444",
             stroke="none",
+            animate_ms=500,
             base_url=self.mock_srv.base_url,
             token=EXPECTED_TOKEN,
             controller="antigravity",
@@ -773,6 +785,8 @@ class DesktopHandClientTests(unittest.TestCase):
         self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
         self.assertEqual(self.mock_srv.requests[-1]["body"]["fill"], "#ef4444")
         self.assertEqual(self.mock_srv.requests[-1]["body"]["stroke"], "none")
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["animateMs"], 500)
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["shapes"][1], path_shape)
 
         mod_clr = dh.clear_draw(
             base_url=self.mock_srv.base_url,

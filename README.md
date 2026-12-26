@@ -59,6 +59,10 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - `circle` / `ellipse`：`{ type: "circle" | "ellipse", cx, cy, rx, ry, fill?, stroke?, color?, strokeWidth? }`（`circle` 亦支持传 `r`）
   - `arrow`：`{ type: "arrow", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
   - `line`：`{ type: "line", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
+  - `path`（铅笔原语）：`{ type: "path", points: [{ x, y }, ...], strokeWidth?, color?, stroke?, smooth?, animateMs? }`
+    - `points` 支持数百点，单条路径上限 **2000 点**；每条 `path` 计 **1 个图形**（单组 100 图形上限不变）；
+    - 默认启用向心 **Catmull-Rom** 平滑拟合（传 `smooth: false` 绘制原始折线），**圆头圆角连接**与抗锯齿渲染（半透明笔触无节点重叠发暗）；
+    - `animateMs`（可选，支持单图形或整组默认，上限 `60000` ms）：笔触按约 **30fps** 沿路径弧长逐帧长出（一笔一画），动画期间用户退让（`yielding`）或急停（`Esc` / `/v1/stop`）立即清除并停止动画；**`ttlMs` 从动画完成后开始计时**（即总驻留时长 = `animateMs + ttlMs`）。
   - 坐标均为**屏幕绝对坐标**；`rect`/`circle`/`ellipse` 支持 `fill`（实心填充色，如 `#2563eb`、`rgba(37,99,235,0.4)`）与 `stroke`（描边色，兼容现有 `color` 作描边色），二者可单独指定（仅传 `fill` 时为无描边实心填充）或同时指定；颜色与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色描边（`#2563eb`）、线宽 `3px`。
 - **标准画框流程与坐标校准**：
   - **先 `observe` 定位控件 `rect`（以 UIA 坐标为准）再画，不要凭截图目测估坐标**：UIA 返回的控件 `rect` 已是 Windows 物理屏幕绝对坐标，可直接传给 `flick_draw` 画框；
@@ -88,7 +92,20 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
         { "type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "fill": "rgba(37,99,235,0.25)", "stroke": "#2563eb", "strokeWidth": 3 },
         { "type": "circle", "cx": 400, "cy": 302, "r": 10, "fill": "#ef4444" },
         { "type": "arrow", "x1": 340, "y1": 240, "x2": 420, "y2": 280 },
-        { "type": "text", "x": 420, "y": 252, "text": "点击确认按钮", "fontSize": 18 }
+        { "type": "text", "x": 420, "y": 252, "text": "点击确认按钮", "fontSize": 18 },
+        {
+          "type": "path",
+          "points": [
+            { "x": 410, "y": 336 },
+            { "x": 470, "y": 344 },
+            { "x": 540, "y": 334 },
+            { "x": 590, "y": 342 }
+          ],
+          "strokeWidth": 4,
+          "color": "#ef4444",
+          "smooth": true,
+          "animateMs": 600
+        }
       ]
     }
     ```
@@ -105,12 +122,23 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
     # 如需使用截图内坐标 (shot_x, shot_y)，必须先换算为屏幕绝对坐标
     sx, sy = dh.screenshot_to_screen(320, 180, obs)
 
-    # 2. 画目标框 + label 自适应标签框（自动测宽定框并在框内画字）
+    # 2. 画目标框 + label 自适应标签框 + 铅笔手绘下划线（逐帧动画）
     res = dh.draw(
         [
             {"type": "rect", "x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "stroke": "#2563eb", "strokeWidth": 3},
             {"type": "rect", "x": r["x"], "y": max(0, r["y"] - 40), "text": "点击确认", "padding": 8, "fontSize": 18, "fill": "#2563eb"},
             {"type": "circle", "cx": sx, "cy": sy, "r": 10, "fill": "#ef4444"},
+            {
+                "type": "path",
+                "points": [
+                    {"x": r["x"], "y": r["y"] + r["height"] + 12},
+                    {"x": r["x"] + r["width"] * 0.5, "y": r["y"] + r["height"] + 18},
+                    {"x": r["x"] + r["width"], "y": r["y"] + r["height"] + 10},
+                ],
+                "strokeWidth": 4,
+                "color": "#ef4444",
+                "animateMs": 500,
+            },
         ],
         id="hint_submit",
         ttl_ms=8000,

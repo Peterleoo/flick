@@ -8,13 +8,19 @@ import {
   DEFAULT_DRAW_COLOR_RGB,
   DEFAULT_DRAW_TTL_MS,
   DEFAULT_RECT_LABEL_PADDING,
+  DRAW_ANIMATE_FRAME_MS,
   DrawValidationError,
+  fitCatmullRomPath,
+  MAX_DRAW_ANIMATE_MS,
   MAX_DRAW_GROUPS,
   MAX_DRAW_TTL_MS,
+  MAX_PATH_POINTS,
+  MAX_SHAPES_PER_GROUP,
   measureDrawText,
   measureFallbackDrawText,
   normalizeDrawShape,
   parseDrawColor,
+  slicePathByProgress,
   summarizeDrawShape,
   validateDrawRequest,
 } from '../src/draw.mjs';
@@ -1469,5 +1475,508 @@ test('rect label 自适应模式：按测宽自动定框、框内画字且自适
     );
   } finally {
     drawManager.dispose();
+  }
+});
+
+test('path 铅笔原语：点列渲染像素、圆头圆角连接、抗锯齿、半透明无重叠发暗与单条计1图形', () => {
+  // 1. L 形折线（smooth:false），验证圆头、圆角连接、抗锯齿与半透明节点无叠加发暗
+  const semiRed = 'rgba(239, 68, 68, 0.5)';
+  const pathShape = normalizeDrawShape(
+    {
+      type: 'path',
+      points: [
+        { x: 50, y: 100 },
+        { x: 150, y: 100 },
+        { x: 150, y: 200 },
+      ],
+      strokeWidth: 10,
+      color: semiRed,
+      smooth: false,
+    },
+    0
+  );
+  const bounds = computeDrawBounds([pathShape]);
+  assert.ok(bounds && bounds.width > 100 && bounds.height > 100);
+
+  const bgra = buildDrawPixelsBGRA({ bounds, shapes: [pathShape] });
+  const { count } = countNonEmptyPixels(bgra, bounds.width, bounds.height);
+  assert.ok(count > 1500, `path 非空像素应充足（实际 ${count}）`);
+
+  const pxAt = (sx, sy) => readPixelBGRA(bgra, bounds.width, sx - bounds.x, sy - bounds.y);
+
+  // 圆头：起点 (50,100) 左侧半径内 (47,100) 有像素，但方头才有的外斜角 (45,95) 应透明
+  assert.ok(pxAt(47, 100).a > 50, '起点左侧圆头内应有像素');
+  assert.equal(pxAt(45, 95).a, 0, '圆头外斜角 (45,95) 应透明（非方头）');
+
+  // 圆角连接：拐角 (150,100) 半径内 (153,97) 有像素，尖角 miter 外斜角 (155,95) 应透明
+  assert.ok(pxAt(153, 97).a > 0, '拐角圆角连接处 (153,97) 应有像素');
+  assert.equal(pxAt(155, 95).a, 0, '拐角尖角外侧 (155,95) 应透明（非尖角 miter）');
+
+  // 抗锯齿：圆头与圆角连接弧边及斜向路径均存在 0 < a < 128 的半覆盖过渡像素
+  const aaSampleAlphas = [];
+  for (let sy = 94; sy <= 106; sy++) {
+    for (let sx = 44; sx <= 52; sx++) {
+      aaSampleAlphas.push(pxAt(sx, sy).a);
+    }
+  }
+  const hasAntiAliasedEdge = aaSampleAlphas.some((a) => a > 0 && a < 120);
+  assert.ok(hasAntiAliasedEdge, `圆头/曲线边缘应存在抗锯齿过渡像素，实测采样: ${aaSampleAlphas.join(',')}`);
+
+  // 半透明无节点重叠发暗：拐角 (150,100) 的 alpha 与线段中点 (100,100) 一致（~128，绝非 ~192）
+  const midPx = pxAt(100, 100);
+  const cornerPx = pxAt(150, 100);
+  assert.equal(midPx.a, 128, `线段中心 alpha 应为 128，实际 ${midPx.a}`);
+  assert.equal(cornerPx.a, 128, `拐角节点 alpha 应为 128（无双倍叠加发暗），实际 ${cornerPx.a}`);
+
+  // 2. 单点路径渲染为圆点；加粗后像素显著增加
+  const dotPath = normalizeDrawShape(
+    { type: 'path', points: [{ x: 80, y: 80 }], strokeWidth: 8, color: '#2563eb' },
+    0
+  );
+  const dotBounds = computeDrawBounds([dotPath]);
+  const dotBgra = buildDrawPixelsBGRA({ bounds: dotBounds, shapes: [dotPath] });
+  const dotCount = countNonEmptyPixels(dotBgra, dotBounds.width, dotBounds.height).count;
+  assert.ok(dotCount > 30, `单点 path 应渲染圆点（实际 ${dotCount} 像素）`);
+
+  const thinPath = normalizeDrawShape(
+    { type: 'path', points: [{ x: 10, y: 10 }, { x: 110, y: 10 }], strokeWidth: 2 },
+    0
+  );
+  const thickPath = normalizeDrawShape(
+    { type: 'path', points: [{ x: 10, y: 10 }, { x: 110, y: 10 }], strokeWidth: 10 },
+    0
+  );
+  const thinB = computeDrawBounds([thinPath]);
+  const thickB = computeDrawBounds([thickPath]);
+  const thinC = countNonEmptyPixels(buildDrawPixelsBGRA({ bounds: thinB, shapes: [thinPath] }), thinB.width, thinB.height).count;
+  const thickC = countNonEmptyPixels(buildDrawPixelsBGRA({ bounds: thickB, shapes: [thickPath] }), thickB.width, thickB.height).count;
+  assert.ok(thickC > thinC * 2.5, `path 加粗后像素数应显著增加 (${thickC} vs ${thinC})`);
+
+  // 3. 单条 path 算 1 个图形，单组 100 图形上限不变
+  const hundredPaths = Array.from({ length: MAX_SHAPES_PER_GROUP }, (_, i) => ({
+    type: 'path',
+    points: [
+      { x: i * 5, y: 10 },
+      { x: i * 5 + 20, y: 40 },
+    ],
+  }));
+  const valid100 = validateDrawRequest({ shapes: hundredPaths });
+  assert.equal(valid100.shapes.length, MAX_SHAPES_PER_GROUP);
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        shapes: [...hundredPaths, { type: 'path', points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] }],
+      }),
+    DrawValidationError
+  );
+});
+
+test('path 平滑曲线：默认 Catmull-Rom 拟合平滑弯曲，smooth:false 绘制原始折线', () => {
+  const controlPts = [
+    { x: 50, y: 150 },
+    { x: 150, y: 50 },
+    { x: 250, y: 150 },
+  ];
+
+  // 纯函数校验 Catmull-Rom 采样加密并经过所有控制点
+  const fitted = fitCatmullRomPath(controlPts);
+  assert.ok(fitted.length > controlPts.length * 4, `Catmull-Rom 应显著加密点列（实际 ${fitted.length} 点）`);
+  assert.deepEqual(fitted[0], controlPts[0]);
+  assert.deepEqual(fitted[fitted.length - 1], controlPts[2]);
+  assert.ok(
+    fitted.some((p) => Math.abs(p.x - 150) < 1e-6 && Math.abs(p.y - 50) < 1e-6),
+    'Catmull-Rom 曲线应穿过中间控制点 (150,50)'
+  );
+  // x ≈ 100 处曲线应弯向顶点上方（y 明显小于直弦中点 y=100）
+  const nearMid = fitted.reduce((best, p) =>
+    Math.abs(p.x - 100) < Math.abs(best.x - 100) ? p : best
+  );
+  assert.ok(
+    nearMid.y < 92,
+    `Catmull-Rom 在 x≈100 处应明显高于直弦 y=100（实际 (${nearMid.x.toFixed(1)}, ${nearMid.y.toFixed(1)})）`
+  );
+
+  // 对比渲染结果：smooth:true（默认） vs smooth:false
+  const smoothShape = normalizeDrawShape(
+    { type: 'path', points: controlPts, strokeWidth: 4, color: '#2563eb' },
+    0
+  );
+  const rawShape = normalizeDrawShape(
+    { type: 'path', points: controlPts, strokeWidth: 4, color: '#2563eb', smooth: false },
+    0
+  );
+  assert.equal(smoothShape.smooth, true);
+  assert.equal(rawShape.smooth, false);
+
+  const bounds = computeDrawBounds([smoothShape, rawShape]);
+  const smoothBuf = buildDrawPixelsBGRA({ bounds, shapes: [smoothShape] });
+  const rawBuf = buildDrawPixelsBGRA({ bounds, shapes: [rawShape] });
+  countNonEmptyPixels(smoothBuf, bounds.width, bounds.height);
+  countNonEmptyPixels(rawBuf, bounds.width, bounds.height);
+
+  const pxSmooth = (sx, sy) => readPixelBGRA(smoothBuf, bounds.width, sx - bounds.x, sy - bounds.y);
+  const pxRaw = (sx, sy) => readPixelBGRA(rawBuf, bounds.width, sx - bounds.x, sy - bounds.y);
+
+  // 两者都穿过 3 个控制点
+  for (const pt of controlPts) {
+    assert.ok(pxSmooth(pt.x, pt.y).a > 150, `smooth 曲线应穿过控制点 (${pt.x},${pt.y})`);
+    assert.ok(pxRaw(pt.x, pt.y).a > 150, `折线应穿过控制点 (${pt.x},${pt.y})`);
+  }
+
+  // 直弦中点 (100,100)：折线命中，平滑曲线绕开
+  assert.ok(pxRaw(100, 100).a > 150, 'smooth:false 应在直弦中点 (100,100) 有像素');
+  assert.equal(pxSmooth(100, 100).a, 0, 'smooth:true 曲线应偏离直弦中点 (100,100)');
+
+  // 曲线肩部 (100,88)：平滑曲线命中，折线透明
+  assert.ok(pxSmooth(100, 88).a > 150, 'smooth:true 应在平滑弧线点 (100,88) 有像素');
+  assert.equal(pxRaw(100, 88).a, 0, 'smooth:false 不应在弧线外侧 (100,88) 有像素');
+});
+
+test('path 点数上限与参数校验：支持数百点及上限 2000 点，超限/空点/非法参数抛错，日志只记点数', () => {
+  // 1. 支持数百点（500 点正弦波路径）并正常渲染
+  const pts500 = Array.from({ length: 500 }, (_, i) => ({
+    x: 40 + i * 1.2,
+    y: 200 + Math.sin(i * 0.08) * 40,
+  }));
+  const req500 = validateDrawRequest({
+    shapes: [{ type: 'path', points: pts500, strokeWidth: 3, color: '#22c55e' }],
+  });
+  assert.equal(req500.shapes.length, 1);
+  const b500 = computeDrawBounds(req500.shapes);
+  const buf500 = buildDrawPixelsBGRA({ bounds: b500, shapes: req500.shapes });
+  const { count: count500 } = countNonEmptyPixels(buf500, b500.width, b500.height);
+  assert.ok(count500 > 1000, `500 点路径应渲染充足像素（实际 ${count500}）`);
+
+  // 2. 边界值：恰好 MAX_PATH_POINTS (2000) 点允许通过并可渲染
+  const ptsMax = Array.from({ length: MAX_PATH_POINTS }, (_, i) => ({
+    x: 20 + (i % 400),
+    y: 20 + Math.floor(i / 400) * 15,
+  }));
+  const normMax = normalizeDrawShape({ type: 'path', points: ptsMax, strokeWidth: 2 }, 0);
+  assert.equal(normMax.points.length, MAX_PATH_POINTS);
+  const bMax = computeDrawBounds([normMax]);
+  const bufMax = buildDrawPixelsBGRA({ bounds: bMax, shapes: [normMax] });
+  assert.ok(countNonEmptyPixels(bufMax, bMax.width, bMax.height).count > 500);
+
+  // 3. 超限：2001 点抛出 DrawValidationError
+  const ptsOver = [...ptsMax, { x: 500, y: 500 }];
+  assert.throws(
+    () => normalizeDrawShape({ type: 'path', points: ptsOver }, 0),
+    (err) => err instanceof DrawValidationError && /上限/.test(err.message)
+  );
+
+  // 4. 其他非法参数
+  assert.throws(() => normalizeDrawShape({ type: 'path', points: [] }, 0), DrawValidationError);
+  assert.throws(() => normalizeDrawShape({ type: 'path', points: 'bad' }, 0), DrawValidationError);
+  assert.throws(
+    () => normalizeDrawShape({ type: 'path', points: [{ x: 10, y: NaN }] }, 0),
+    DrawValidationError
+  );
+  assert.throws(
+    () => normalizeDrawShape({ type: 'path', points: [[10, 20]] }, 0),
+    DrawValidationError
+  );
+  assert.throws(
+    () => normalizeDrawShape({ type: 'path', points: [{ x: 0, y: 0 }], smooth: 'yes' }, 0),
+    DrawValidationError
+  );
+  assert.throws(
+    () => normalizeDrawShape({ type: 'path', points: [{ x: 0, y: 0 }], animateMs: -10 }, 0),
+    DrawValidationError
+  );
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        animateMs: -5,
+        shapes: [{ type: 'path', points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] }],
+      }),
+    DrawValidationError
+  );
+
+  // 5. animateMs 上限钳位与日志摘要不倾倒全部点列
+  const clampedAnim = validateDrawRequest({
+    animateMs: 999_999,
+    shapes: [{ type: 'path', points: pts500 }],
+  });
+  assert.equal(clampedAnim.animateMs, MAX_DRAW_ANIMATE_MS);
+  const summary = summarizeDrawShape(clampedAnim.shapes[0]);
+  assert.deepEqual(summary, {
+    type: 'path',
+    pointCount: 500,
+    smooth: true,
+    startX: pts500[0].x,
+    startY: pts500[0].y,
+    endX: pts500[499].x,
+    endY: pts500[499].y,
+    animateMs: MAX_DRAW_ANIMATE_MS,
+  });
+  assert.equal('points' in summary, false);
+});
+
+test('path 逐帧动画（animateMs）：约 30fps 帧递增、TTL 从动画完成后起算、退让与急停立即清除', async () => {
+  // 1. 纯函数 slicePathByProgress 精度验证
+  const linePts = [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 100 },
+  ];
+  const cum = new Float64Array([0, 100, 200]);
+  assert.deepEqual(slicePathByProgress(linePts, cum, 200, 0), [{ x: 0, y: 0 }]);
+  assert.deepEqual(slicePathByProgress(linePts, cum, 200, 0.25), [
+    { x: 0, y: 0 },
+    { x: 50, y: 0 },
+  ]);
+  assert.deepEqual(slicePathByProgress(linePts, cum, 200, 0.75), [
+    { x: 0, y: 0 },
+    { x: 100, y: 0 },
+    { x: 100, y: 50 },
+  ]);
+  assert.deepEqual(slicePathByProgress(linePts, cum, 200, 1), linePts);
+
+  // 2. fake timer 精确验证 30fps 逐帧递增与 TTL 从动画完成后起算
+  const timers = createFakeTimers();
+  let now = 1_700_000_000_000;
+  const { native, calls } = createDrawNativeStub();
+  const drawManager = createDrawManager({
+    native,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    nowFn: () => now,
+  });
+
+  try {
+    const res = drawManager.draw({
+      id: 'anim_stroke',
+      ttlMs: 3000,
+      shapes: [
+        {
+          type: 'path',
+          points: [
+            { x: 100, y: 100 },
+            { x: 250, y: 100 },
+            { x: 400, y: 100 },
+          ],
+          strokeWidth: 6,
+          color: '#2563eb',
+          animateMs: 200,
+        },
+      ],
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.animateMs, 200);
+    assert.equal(res.body.ttlMs, 3000);
+    assert.equal(res.body.expiresAt, new Date(now + 200 + 3000).toISOString());
+    assert.equal(drawManager.getActiveGroups()[0].animating, true);
+
+    // 逐帧推进动画定时器直到进入 TTL 阶段
+    const scheduledDelays = [];
+    let guard = 0;
+    while (drawManager.getActiveGroups()[0]?.animating && guard++ < 50) {
+      const nextTask = timers.tasks.values().next().value;
+      assert.ok(nextTask, '动画进行中应存在下一帧定时器');
+      scheduledDelays.push(nextTask.delay);
+      now += nextTask.delay;
+      timers.fireById(nextTask.id);
+    }
+
+    // 约 30fps（每帧约 33ms）
+    assert.ok(scheduledDelays.length >= 5, `200ms @ 30fps 应调度至少 5 帧（实际 ${scheduledDelays.length}）`);
+    assert.equal(scheduledDelays[0], DRAW_ANIMATE_FRAME_MS);
+
+    // 验证每帧像素数严格单调递增、包围盒稳定不抖动
+    const renders = calls.filter((c) => c.op === 'renderDrawOverlay');
+    assert.equal(renders.length, scheduledDelays.length + 1);
+    const frameCounts = renders.map(
+      (r) => countNonEmptyPixels(r.pixels, r.width, r.height).count
+    );
+    for (let i = 1; i < frameCounts.length; i++) {
+      assert.ok(
+        frameCounts[i] > frameCounts[i - 1],
+        `第 ${i} 帧像素(${frameCounts[i]})应严格大于第 ${i - 1} 帧(${frameCounts[i - 1]})`
+      );
+      assert.equal(renders[i].width, renders[0].width, '动画期间 overlay 宽度应稳定');
+      assert.equal(renders[i].height, renders[0].height, '动画期间 overlay 高度应稳定');
+    }
+
+    // 动画完成后组仍存活，且此时才启动 ttlMs=3000 定时器
+    assert.equal(drawManager.activeCount(), 1);
+    assert.equal(drawManager.getActiveGroups()[0].animating, false);
+    assert.equal(timers.pendingCount(), 1);
+    const ttlTask = timers.tasks.values().next().value;
+    assert.equal(ttlTask.delay, 3000, 'TTL 定时器应在动画完成后按完整 ttlMs 启动');
+
+    // TTL 到期后彻底清除并隐藏窗口
+    timers.fireById(ttlTask.id);
+    assert.equal(drawManager.activeCount(), 0);
+  } finally {
+    drawManager.dispose();
+  }
+
+  // 3. 动画进行中退让（yielding）与 Esc 急停（stopped）立即清除并终止后续动画帧
+  let tick = 50000;
+  let lastInput = 1000;
+  let escPressed = false;
+  const timers2 = createFakeTimers();
+  let now2 = 1_700_000_100_000;
+  const { native: uiNative, calls: calls2 } = createDrawNativeStub();
+  const native2 = {
+    ...uiNative,
+    getTickCount: () => tick,
+    getLastInputTime: () => lastInput,
+    isKeyDown: (vk) => vk === VK_ESCAPE && escPressed,
+    wasKeyPressed: (vk) => {
+      if (vk !== VK_ESCAPE) return false;
+      const hit = escPressed;
+      escPressed = false;
+      return hit;
+    },
+  };
+  const indicator = createIndicator({
+    native: native2,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+    setTimeoutFn: timers2.setTimeoutFn,
+    clearTimeoutFn: timers2.clearTimeoutFn,
+  });
+  const safety = new SafetyManager({
+    native: native2,
+    indicator,
+    syntheticGraceMs: 400,
+    userIdleThresholdMs: 1500,
+  });
+  const dm2 = createDrawManager({
+    native: native2,
+    indicator,
+    safety,
+    setTimeoutFn: timers2.setTimeoutFn,
+    clearTimeoutFn: timers2.clearTimeoutFn,
+    nowFn: () => now2,
+  });
+
+  try {
+    // 3a. 动画期间退让立即清除
+    dm2.draw({
+      id: 'anim_yield',
+      ttlMs: 5000,
+      animateMs: 500,
+      shapes: [
+        {
+          type: 'path',
+          points: [
+            { x: 50, y: 50 },
+            { x: 350, y: 250 },
+          ],
+          strokeWidth: 4,
+        },
+      ],
+    });
+    assert.equal(dm2.activeCount(), 1);
+    assert.equal(dm2.getActiveGroups()[0].animating, true);
+
+    // 先推进一帧
+    const animTask = Array.from(timers2.tasks.values()).find((t) => t.delay <= DRAW_ANIMATE_FRAME_MS);
+    assert.ok(animTask);
+    now2 += animTask.delay;
+    timers2.fireById(animTask.id);
+    assert.equal(dm2.getActiveGroups()[0].animating, true);
+
+    const drawRenderCall = calls2.find((c) => c.op === 'renderDrawOverlay');
+    assert.ok(drawRenderCall);
+    const drawHwnd = drawRenderCall.hwnd;
+    const rendersBeforeYield = calls2.filter((c) => c.op === 'renderDrawOverlay').length;
+    const drawHidesBeforeYield = calls2.filter(
+      (c) => c.op === 'hideOverlayWindow' && c.hwnd === drawHwnd
+    ).length;
+
+    // 模拟用户手动输入触发退让
+    tick = 52000;
+    lastInput = 51980;
+    assert.equal(indicator.pollUserInputNow(), true);
+    assert.equal(indicator.getState().state, 'yielding');
+    assert.equal(dm2.activeCount(), 0, '动画期间退让必须立即清除标注');
+    assert.equal(
+      calls2.filter((c) => c.op === 'hideOverlayWindow' && c.hwnd === drawHwnd).length,
+      drawHidesBeforeYield + 1,
+      '退让时必须立即隐藏 draw overlay'
+    );
+    // 确认无残留动画定时器（剩余定时任务均非 33ms 动画帧）
+    assert.equal(
+      Array.from(timers2.tasks.values()).some((t) => t.delay <= DRAW_ANIMATE_FRAME_MS),
+      false,
+      '退让后不得残留任何动画帧定时器'
+    );
+    assert.equal(calls2.filter((c) => c.op === 'renderDrawOverlay').length, rendersBeforeYield);
+
+    // 3b. 动画期间 Esc 急停立即清除
+    tick = 56000; // 用户空闲后重新绘制
+    dm2.draw({
+      id: 'anim_esc',
+      ttlMs: 5000,
+      shapes: [
+        {
+          type: 'path',
+          points: [
+            { x: 100, y: 100 },
+            { x: 300, y: 300 },
+          ],
+          animateMs: 500,
+        },
+      ],
+    });
+    assert.equal(dm2.activeCount(), 1);
+    assert.equal(dm2.getActiveGroups()[0].animating, true);
+
+    escPressed = true;
+    lastInput = tick;
+    assert.equal(safety.checkEmergencyStop(), true);
+    assert.equal(dm2.activeCount(), 0, '动画期间 Esc 急停必须立即清除标注');
+    assert.equal(
+      Array.from(timers2.tasks.values()).some((t) => t.delay <= DRAW_ANIMATE_FRAME_MS),
+      false,
+      '急停后不得残留任何动画帧定时器'
+    );
+  } finally {
+    dm2.dispose();
+    indicator.dispose();
+  }
+
+  // 4. 真实短动画端到端：逐帧增长并在 animateMs + ttlMs 后消失
+  const { native: realNative, calls: realCalls } = createDrawNativeStub();
+  const realDm = createDrawManager({ native: realNative });
+  try {
+    realDm.draw({
+      id: 'real_anim',
+      ttlMs: 60,
+      shapes: [
+        {
+          type: 'path',
+          points: [
+            { x: 20, y: 20 },
+            { x: 220, y: 20 },
+          ],
+          strokeWidth: 4,
+          animateMs: 110,
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 240));
+    const realRenders = realCalls.filter((c) => c.op === 'renderDrawOverlay');
+    assert.ok(realRenders.length >= 3, `真实 110ms 动画应渲染多帧（实际 ${realRenders.length}）`);
+    const firstPx = countNonEmptyPixels(
+      realRenders[0].pixels,
+      realRenders[0].width,
+      realRenders[0].height
+    ).count;
+    const lastPx = countNonEmptyPixels(
+      realRenders[realRenders.length - 1].pixels,
+      realRenders[realRenders.length - 1].width,
+      realRenders[realRenders.length - 1].height
+    ).count;
+    assert.ok(lastPx > firstPx * 3, `末帧像素(${lastPx})应远大于首帧(${firstPx})`);
+    assert.equal(realDm.activeCount(), 0, 'animateMs + ttlMs 后应自动消失');
+  } finally {
+    realDm.dispose();
   }
 });

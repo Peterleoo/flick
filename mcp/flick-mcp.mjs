@@ -283,7 +283,7 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_draw',
     description:
-      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height,fill?,stroke?)、circle/ellipse(cx,cy,rx,ry,fill?,stroke?)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)；rect/circle/ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独（仅 fill 时无描边）或同时指定，默认蓝色描边；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时自动清除全部标注。审计日志只记图形类型/坐标/文字长度，不记原文。',
+      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height,fill?,stroke?)、circle/ellipse(cx,cy,rx,ry,fill?,stroke?)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)、path(points,strokeWidth?,color?,smooth?,animateMs?)；path 为铅笔原语（points 最多 2000 点，默认 Catmull-Rom 曲线平滑可传 smooth:false 关闭，圆头圆角抗锯齿，一条算一个图形，可选 animateMs 按约 30fps 沿路径逐帧长出）；rect/circle/ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独（仅 fill 时无描边）或同时指定，默认蓝色描边；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms；含 animateMs 时 ttlMs 从动画完成后起算，即总驻留 = animateMs + ttlMs）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时立即清除全部标注与进行中的动画。审计日志只记图形类型/坐标/文字长度/点数，不记原文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -300,7 +300,7 @@ export const TOOLS = Object.freeze([
           type: 'number',
           minimum: 1,
           maximum: 60000,
-          description: '标注自动消失时长（毫秒，默认 5000，上限 60000）。仅 op="draw" 时有效。',
+          description: '标注自动消失时长（毫秒，默认 5000，上限 60000；含 animateMs 动画时从动画完成后开始计时）。仅 op="draw" 时有效。',
         },
         color: {
           type: 'string',
@@ -320,17 +320,23 @@ export const TOOLS = Object.freeze([
           maximum: 64,
           description: '整组默认线条粗细（像素，默认 3）。仅 op="draw" 时有效。',
         },
+        animateMs: {
+          type: 'number',
+          minimum: 0,
+          maximum: 60000,
+          description: '整组默认 path 逐帧书写动画时长（毫秒，约 30fps 沿路径长出，默认 0 立即画完；ttlMs 从动画完成后起算）。仅 op="draw" 时有效。',
+        },
         shapes: {
           type: 'array',
           minItems: 1,
           maxItems: 100,
-          description: '要绘制的图形数组（op="draw" 时必填，坐标均为屏幕绝对坐标）。',
+          description: '要绘制的图形数组（op="draw" 时必填，坐标均为屏幕绝对坐标；每条 path 计 1 个图形）。',
           items: {
             type: 'object',
             properties: {
               type: {
                 type: 'string',
-                enum: ['text', 'rect', 'circle', 'ellipse', 'arrow', 'line'],
+                enum: ['text', 'rect', 'circle', 'ellipse', 'arrow', 'line', 'path'],
                 description: '图形类型。',
               },
               x: { type: 'number', description: 'text/rect 左上角屏幕 X 坐标。' },
@@ -348,6 +354,31 @@ export const TOOLS = Object.freeze([
               y1: { type: 'number', description: 'arrow/line 起点屏幕 Y 坐标。' },
               x2: { type: 'number', description: 'arrow/line 终点屏幕 X 坐标。' },
               y2: { type: 'number', description: 'arrow/line 终点屏幕 Y 坐标。' },
+              points: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 2000,
+                description: 'path 路径点列（屏幕绝对坐标 [{ x, y }, ...]，支持数百点，上限 2000 点）。',
+                items: {
+                  type: 'object',
+                  properties: {
+                    x: { type: 'number', description: '路径点屏幕 X 坐标。' },
+                    y: { type: 'number', description: '路径点屏幕 Y 坐标。' },
+                  },
+                  required: ['x', 'y'],
+                  additionalProperties: false,
+                },
+              },
+              smooth: {
+                type: 'boolean',
+                description: 'path 是否启用 Catmull-Rom 曲线平滑拟合（默认 true；传 false 绘制原始折线）。',
+              },
+              animateMs: {
+                type: 'number',
+                minimum: 0,
+                maximum: 60000,
+                description: 'path 逐帧书写动画时长（毫秒，约 30fps 沿路径长出，覆盖组默认 animateMs；ttlMs 从动画完成后起算）。',
+              },
               color: { type: 'string', description: '图形颜色（覆盖组默认色；对 rect/circle/ellipse 兼容作描边色，默认蓝色）。' },
               stroke: { type: 'string', description: '描边颜色（控制描边，优先于 color；传 "none" 可禁用描边）。' },
               fill: { type: 'string', description: '实心填充颜色（仅 rect/circle/ellipse 支持；仅传 fill 时无描边，可与 stroke/color 同时使用）。' },
@@ -846,6 +877,7 @@ export function createMcpHandler({
       if (args.stroke !== undefined) body.stroke = args.stroke;
       if (args.fill !== undefined) body.fill = args.fill;
       if (args.strokeWidth !== undefined) body.strokeWidth = args.strokeWidth;
+      if (args.animateMs !== undefined) body.animateMs = args.animateMs;
 
       const resp = await callDaemon('POST', '/v1/draw', body);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {

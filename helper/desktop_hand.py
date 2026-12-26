@@ -480,10 +480,13 @@ class DesktopHandClient:
         stroke_width=None,
         fill=None,
         stroke=None,
+        animate_ms=None,
     ):
         """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
 
         rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
+        path 铅笔原语支持 points（[{x, y}, ...]，上限 2000 点）、smooth（默认 True，Catmull-Rom 拟合）、
+        strokeWidth、color 与 animateMs（可选，约 30fps 逐帧沿路径生长；ttl_ms 从动画完成后起算）。
         """
         body = {"shapes": shapes}
         if id is not None:
@@ -498,6 +501,8 @@ class DesktopHandClient:
             body["fill"] = fill
         if stroke_width is not None:
             body["strokeWidth"] = stroke_width
+        if animate_ms is not None:
+            body["animateMs"] = animate_ms
         return self._request("POST", "/v1/draw", body)
 
     def clear_draw(self, id=None):
@@ -637,6 +642,7 @@ def draw(
     stroke_width=None,
     fill=None,
     stroke=None,
+    animate_ms=None,
     *,
     base_url=None,
     token=None,
@@ -647,6 +653,8 @@ def draw(
     """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
 
     rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
+    path 铅笔原语支持 points（[{x, y}, ...]，上限 2000 点）、smooth（默认 True，Catmull-Rom 拟合）、
+    strokeWidth、color 与 animateMs（可选，约 30fps 逐帧沿路径生长；ttl_ms 从动画完成后起算）。
     """
     return DesktopHandClient(
         base_url=base_url,
@@ -662,6 +670,7 @@ def draw(
         stroke_width=stroke_width,
         fill=fill,
         stroke=stroke,
+        animate_ms=animate_ms,
     )
 
 
