@@ -82,6 +82,34 @@ class _MockDaemonServer:
                     return
 
                 if method == "POST" and self.path == "/v1/observe":
+                    target_win = (parsed_body or {}).get("window")
+                    if target_win == "9001:9002":
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "observationId": "obs_masked_1",
+                                "window": {
+                                    "hwnd": 9001,
+                                    "pid": 9002,
+                                    "title": "1Password",
+                                    "process": "1Password.exe",
+                                    "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                                },
+                                "controls": [
+                                    {
+                                        "id": "c1",
+                                        "role": "edit",
+                                        "name": "",
+                                        "rect": {"x": 20, "y": 40, "width": 200, "height": 28},
+                                    }
+                                ],
+                                "truncated": False,
+                                "masked": True,
+                                "reason": "password_manager",
+                            },
+                        )
+                        return
                     self._send_json(
                         200,
                         {
@@ -96,6 +124,7 @@ class _MockDaemonServer:
                             },
                             "controls": [],
                             "truncated": False,
+                            "masked": False,
                         },
                     )
                     return
@@ -477,6 +506,39 @@ class DesktopHandClientTests(unittest.TestCase):
             with self.assertRaises(dh.DesktopHandError) as ctx:
                 dh._tunnel_proxy()
             self.assertIn("HTTPS_PROXY", str(ctx.exception))
+
+    def test_observe_masked_passthrough(self):
+        """验证 observe 透传 masked 与 reason 字段（含普通窗口 masked:False 与敏感窗口 masked:True）。"""
+        normal = dh.observe(
+            window="1001:2002",
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertTrue(normal["ok"])
+        self.assertIs(normal["masked"], False)
+        self.assertNotIn("reason", normal)
+
+        masked = dh.observe(
+            window="9001:9002",
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertTrue(masked["ok"])
+        self.assertIs(masked["masked"], True)
+        self.assertEqual(masked["reason"], "password_manager")
+        self.assertEqual(masked["controls"][0]["name"], "")
+
+        # CLI observe 同样原样输出 masked/reason
+        with mock.patch.dict(os.environ, {"FLICK_TOKEN": EXPECTED_TOKEN}):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc = dh.main(
+                    ["--base-url", self.mock_srv.base_url, "observe", "--window", "9001:9002"]
+                )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertIs(parsed["masked"], True)
+        self.assertEqual(parsed["reason"], "password_manager")
 
     def test_cli_outputs_utf8_json(self):
         """验证 CLI status / observe / window-list 输出 ensure_ascii=False 的合法 JSON。"""

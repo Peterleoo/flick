@@ -44,7 +44,7 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_observe',
     description:
-      '观察目标窗口的 UIA 控件树（返回带 c1..cN 编号的控件列表，密码控件已自动脱敏）并可选附带降采样 PNG 截图（纯内存不落盘）。只读低风险操作。',
+      '观察目标窗口的 UIA 控件树（返回带 c1..cN 编号的控件列表，密码控件已自动脱敏；敏感窗口默认遮蔽并返回 masked:true 与 reason，控件仅保留 role+rect 且清空 name）并可选附带降采样 PNG 截图（纯内存不落盘，密码控件区域与敏感窗口整图自动打码）。只读低风险操作。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -549,18 +549,38 @@ function formatDaemonErrorResult(resp) {
   return makeTextResult(`Flick daemon 请求失败（HTTP ${statusCode}）：${String(detail)}`, true);
 }
 
+const MASKED_REASON_LABELS = Object.freeze({
+  password_manager: '密码管理器（password_manager）',
+  banking_payment: '银行/支付（banking_payment）',
+  credential: '凭据/密码（credential）',
+  custom_pattern: '自定义敏感清单（custom_pattern）',
+});
+
 /**
- * 格式化 observe 结果：若含 PNG base64 截图，则将元数据放文本块、图像放 MCP image 内容块。
+ * 格式化 observe 结果：透传 masked/reason，若已遮蔽在文本输出注明「已遮蔽」；
+ * 若含 PNG base64 截图，则将元数据放文本块、图像放 MCP image 内容块。
  */
 function formatObserveResult(data) {
-  if (
+  const isMasked = Boolean(data && typeof data === 'object' && data.masked === true);
+  const hasScreenshot = Boolean(
     data &&
-    typeof data === 'object' &&
-    data.screenshot &&
-    typeof data.screenshot === 'object' &&
-    typeof data.screenshot.data === 'string' &&
-    data.screenshot.data.length > 0
-  ) {
+      typeof data === 'object' &&
+      data.screenshot &&
+      typeof data.screenshot === 'object' &&
+      typeof data.screenshot.data === 'string' &&
+      data.screenshot.data.length > 0
+  );
+
+  const buildText = (payload) => {
+    const jsonText = JSON.stringify(payload, null, 2);
+    if (!isMasked) return jsonText;
+    const reason = typeof data.reason === 'string' && data.reason ? data.reason : 'unknown';
+    const reasonLabel = MASKED_REASON_LABELS[reason] ?? reason;
+    const shotHint = hasScreenshot ? '，截图已整窗打码' : '';
+    return `[已遮蔽] 当前窗口命中敏感清单（类别：${reasonLabel}），控件名称已清空且仅保留 role+rect${shotHint}。\n\n${jsonText}`;
+  };
+
+  if (hasScreenshot) {
     const format = data.screenshot.format === 'jpeg' ? 'jpeg' : 'png';
     const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
     const summary = {
@@ -572,13 +592,13 @@ function formatObserveResult(data) {
     };
     return {
       content: [
-        { type: 'text', text: JSON.stringify(summary, null, 2) },
+        { type: 'text', text: buildText(summary) },
         { type: 'image', data: data.screenshot.data, mimeType },
       ],
       isError: false,
     };
   }
-  return makeTextResult(JSON.stringify(data, null, 2), false);
+  return makeTextResult(buildText(data), false);
 }
 
 /**

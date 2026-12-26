@@ -292,7 +292,7 @@ class DesktopHandClient:
         return self._request("GET", "/v1/status")
 
     def observe(self, window=None, region=None, screenshot=False, max_nodes=None):
-        """观察指定窗口或前台窗口的控件树（可选截图）。"""
+        """观察指定窗口或前台窗口的控件树（可选截图），原样透传 masked/reason 等遮蔽字段。"""
         body = {"screenshot": bool(screenshot)}
         if window is not None:
             body["window"] = window

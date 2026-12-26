@@ -11,6 +11,7 @@ import {
   isAllowedBindAddress,
   loadConfig,
   loadOrCreateToken,
+  parseSensitivePatterns,
 } from '../src/config.mjs';
 import { createNative } from '../src/native.mjs';
 import { createUiaProvider } from '../src/uia.mjs';
@@ -145,6 +146,51 @@ test('loadConfig 支持 DESKTOP_HAND_APPROVAL_TTL_MS 与 --approval-ttl-ms 并�
       `应拒绝非法值 ${JSON.stringify(bad)}`
     );
   }
+});
+
+test('loadConfig 支持 DESKTOP_HAND_SENSITIVE_PATTERNS 与 --sensitive-patterns 并校验非法值', () => {
+  const baseEnv = { DESKTOP_HAND_BIND: '127.0.0.1' };
+
+  // 默认空数组
+  const defCfg = loadConfig({ env: baseEnv, argv: [] });
+  assert.deepEqual(defCfg.sensitivePatterns, []);
+
+  // 环境变量逗号分隔并去重去空白
+  const envCsv = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_SENSITIVE_PATTERNS: ' 公司财务 , MyVault , 公司财务 , ' },
+    argv: [],
+  });
+  assert.deepEqual(envCsv.sensitivePatterns, ['公司财务', 'MyVault']);
+
+  // 环境变量 JSON 数组格式
+  const envJson = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_SENSITIVE_PATTERNS: '["SecretERP","薪资单"]' },
+    argv: [],
+  });
+  assert.deepEqual(envJson.sensitivePatterns, ['SecretERP', '薪资单']);
+
+  // CLI 参数优先于环境变量，支持重复传参和逗号分隔
+  const cliCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_SENSITIVE_PATTERNS: 'FromEnv' },
+    argv: ['--sensitive-patterns', 'Alpha,Beta', '--sensitive-patterns', 'Gamma'],
+  });
+  assert.deepEqual(cliCfg.sensitivePatterns, ['Alpha', 'Beta', 'Gamma']);
+
+  // 非法 JSON / 非字符串元素报错
+  for (const bad of ['[invalid-json', '[123]', '{"a":1}']) {
+    if (bad.startsWith('[')) {
+      assert.throws(
+        () =>
+          loadConfig({
+            env: { ...baseEnv, DESKTOP_HAND_SENSITIVE_PATTERNS: bad },
+            argv: [],
+          }),
+        /非法 sensitivePatterns 配置/
+      );
+    }
+  }
+  assert.throws(() => parseSensitivePatterns(123), /非法 sensitivePatterns 配置/);
+  assert.throws(() => parseSensitivePatterns(['ok', 42]), /非法 sensitivePatterns 配置/);
 });
 
 test('loadOrCreateToken 首次生成并持久化，再次读取保持不变', () => {

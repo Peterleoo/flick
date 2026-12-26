@@ -1,9 +1,126 @@
 import crypto from 'node:crypto';
-import { sanitizeControl } from './safety.mjs';
+import { isSensitiveControl, sanitizeControl } from './safety.mjs';
 
 export const DEFAULT_MAX_NODES = 120;
 export const MAX_NODES_LIMIT = 400;
 export const DEFAULT_TIME_BUDGET_MS = 150;
+
+export const SENSITIVE_REASON_PASSWORD_MANAGER = 'password_manager';
+export const SENSITIVE_REASON_BANKING_PAYMENT = 'banking_payment';
+export const SENSITIVE_REASON_CREDENTIAL = 'credential';
+export const SENSITIVE_REASON_CUSTOM = 'custom_pattern';
+
+// 默认敏感窗口判定清单（命中时只返回分类 reason，绝不回传敏感原文）
+export const DEFAULT_SENSITIVE_RULES = Object.freeze([
+  Object.freeze({
+    reason: SENSITIVE_REASON_PASSWORD_MANAGER,
+    processRe:
+      /(1password|bitwarden|keepassxc|keepass|lastpass|dashlane|enpass|nordpass|roboform|protonpass)/i,
+    titleRe:
+      /(1password|bitwarden|keepassxc|keepass|lastpass|dashlane|enpass|nordpass|roboform|proton\s*pass|密码管理器|password\s*manager)/i,
+  }),
+  Object.freeze({
+    reason: SENSITIVE_REASON_BANKING_PAYMENT,
+    processRe: /(bank|alipay|wechatpay|paypal|银行|网银|支付宝|微信支付)/i,
+    titleRe: /(bank|银行|网银|支付|支付宝|微信支付|alipay|wechat\s*pay|paypal|收银台)/i,
+  }),
+  Object.freeze({
+    reason: SENSITIVE_REASON_CREDENTIAL,
+    processRe: /(credential|keychain|keyring|password|passwd)/i,
+    titleRe: /(credential|凭据|password|passwd|passcode|passphrase|密码|口令|keychain|keyring)/i,
+  }),
+]);
+
+/**
+ * 判定窗口是否命中默认敏感清单或额外配置的 sensitivePatterns。
+ * 命中时仅返回分类 reason（不含敏感标题/进程原文）。
+ */
+export function detectSensitiveWindow(win, extraPatterns = []) {
+  if (!win || typeof win !== 'object') {
+    return { sensitive: false, reason: null };
+  }
+  const title = String(win.title ?? '');
+  const proc = String(win.process ?? win.processName ?? '');
+  const procNoExt = proc.replace(/\.exe$/i, '');
+
+  for (const rule of DEFAULT_SENSITIVE_RULES) {
+    if (
+      (rule.processRe && (rule.processRe.test(proc) || rule.processRe.test(procNoExt))) ||
+      (rule.titleRe && rule.titleRe.test(title))
+    ) {
+      return { sensitive: true, reason: rule.reason };
+    }
+  }
+
+  const patterns = Array.isArray(extraPatterns) ? extraPatterns : [];
+  if (patterns.length > 0) {
+    const titleLower = title.toLowerCase();
+    const procLower = proc.toLowerCase();
+    const procNoExtLower = procNoExt.toLowerCase();
+
+    for (const pat of patterns) {
+      if (pat instanceof RegExp) {
+        if (pat.global || pat.sticky) pat.lastIndex = 0;
+        if (pat.test(title)) return { sensitive: true, reason: SENSITIVE_REASON_CUSTOM };
+        if (pat.global || pat.sticky) pat.lastIndex = 0;
+        if (pat.test(proc) || pat.test(procNoExt)) {
+          return { sensitive: true, reason: SENSITIVE_REASON_CUSTOM };
+        }
+      } else if (typeof pat === 'string') {
+        const needle = pat.trim().toLowerCase();
+        if (!needle) continue;
+        if (
+          titleLower.includes(needle) ||
+          procLower.includes(needle) ||
+          procNoExtLower.includes(needle)
+        ) {
+          return { sensitive: true, reason: SENSITIVE_REASON_CUSTOM };
+        }
+      }
+    }
+  }
+
+  return { sensitive: false, reason: null };
+}
+
+/**
+ * 敏感窗口控件遮蔽：只保留 id + role + rect，清空 name 且剔除其他敏感状态/文本字段。
+ */
+export function maskControlsForSensitiveWindow(rawControls) {
+  const masked = (Array.isArray(rawControls) ? rawControls : []).map((ctrl, originalIndex) => ({
+    ctrl: {
+      role: String(ctrl?.role ?? 'unknown'),
+      name: '',
+      rect: ctrl?.rect
+        ? {
+            x: Math.round(ctrl.rect.x),
+            y: Math.round(ctrl.rect.y),
+            width: Math.round(ctrl.rect.width),
+            height: Math.round(ctrl.rect.height),
+          }
+        : { x: 0, y: 0, width: 0, height: 0 },
+    },
+    originalIndex,
+  }));
+
+  masked.sort((a, b) => {
+    const ra = a.ctrl.rect;
+    const rb = b.ctrl.rect;
+    if (ra.y !== rb.y) return ra.y - rb.y;
+    if (ra.x !== rb.x) return ra.x - rb.x;
+    if (ra.height !== rb.height) return ra.height - rb.height;
+    if (ra.width !== rb.width) return ra.width - rb.width;
+    if (a.ctrl.role !== b.ctrl.role) return a.ctrl.role.localeCompare(b.ctrl.role);
+    return a.originalIndex - b.originalIndex;
+  });
+
+  return masked.map((item, idx) => ({
+    id: `c${idx + 1}`,
+    role: item.ctrl.role,
+    name: '',
+    rect: item.ctrl.rect,
+  }));
+}
 
 export class ObserveError extends Error {
   constructor(message, statusCode = 400) {
@@ -121,9 +238,16 @@ export function computeControlDiff(prevControls = [], nextControls = []) {
 /**
  * 创建观察器（纯逻辑，依赖全部通过参数注入）。
  */
-export function createObserver({ native, uia, capture, safety } = {}) {
+export function createObserver({
+  native,
+  uia,
+  capture,
+  safety,
+  sensitivePatterns = [],
+} = {}) {
   let obsCounter = 0;
   let lastObservation = null;
+  const extraSensitivePatterns = Array.isArray(sensitivePatterns) ? [...sensitivePatterns] : [];
 
   function resolveWindow(targetSpec) {
     const parsed = parseWindowTarget(targetSpec);
@@ -173,6 +297,9 @@ export function createObserver({ native, uia, capture, safety } = {}) {
 
       const wantScreenshot = Boolean(params.screenshot);
       const win = resolveWindow(params.window);
+      const sensitivity = detectSensitiveWindow(win, extraSensitivePatterns);
+      const masked = sensitivity.sensitive;
+      const reason = sensitivity.reason;
 
       const snapshot = uia.snapshot(win.hwnd, { maxNodes, timeBudgetMs });
       const rawList = Array.isArray(snapshot?.controls) ? snapshot.controls : [];
@@ -183,7 +310,9 @@ export function createObserver({ native, uia, capture, safety } = {}) {
         truncated = true;
       }
 
-      const controls = sortAndAssignIds(sliced);
+      const controls = masked
+        ? maskControlsForSensitiveWindow(sliced)
+        : sortAndAssignIds(sliced);
       obsCounter += 1;
       const observationId = `obs_${obsCounter}_${crypto.randomBytes(4).toString('hex')}`;
 
@@ -193,6 +322,8 @@ export function createObserver({ native, uia, capture, safety } = {}) {
         window: win,
         controls,
         truncated,
+        masked,
+        ...(masked ? { reason } : {}),
       };
 
       if (wantScreenshot) {
@@ -200,7 +331,30 @@ export function createObserver({ native, uia, capture, safety } = {}) {
         if (!capture || typeof capture.captureRegion !== 'function') {
           throw new ObserveError('截图服务不可用', 500);
         }
-        result.screenshot = capture.captureRegion(region);
+        if (masked) {
+          result.screenshot = capture.captureRegion(region, { maskAll: true });
+        } else {
+          const sensitiveRects = rawList
+            .filter(
+              (c) =>
+                isSensitiveControl(c) &&
+                c.rect &&
+                Number.isFinite(c.rect.width) &&
+                Number.isFinite(c.rect.height) &&
+                c.rect.width > 0 &&
+                c.rect.height > 0
+            )
+            .map((c) => ({
+              x: Math.round(c.rect.x),
+              y: Math.round(c.rect.y),
+              width: Math.round(c.rect.width),
+              height: Math.round(c.rect.height),
+            }));
+          result.screenshot =
+            sensitiveRects.length > 0
+              ? capture.captureRegion(region, { maskRects: sensitiveRects })
+              : capture.captureRegion(region);
+        }
       }
 
       if (params.recordLast !== false) {
@@ -214,6 +368,8 @@ export function createObserver({ native, uia, capture, safety } = {}) {
           controlCount: controls.length,
           truncated,
           screenshot: wantScreenshot,
+          masked,
+          ...(masked ? { reason } : {}),
           result: 'ok',
         });
       }

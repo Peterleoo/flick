@@ -78,7 +78,7 @@ export function detectTailscaleAddress(interfaces = os.networkInterfaces()) {
 }
 
 /**
- * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms / --approval-ttl-ms）。
+ * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms / --approval-ttl-ms / --sensitive-patterns）。
  */
 function parseArgs(argv = []) {
   const out = {};
@@ -96,9 +96,63 @@ function parseArgs(argv = []) {
       out.indicatorIdleTimeoutMs = argv[++i];
     } else if (arg === '--approval-ttl-ms' && i + 1 < argv.length) {
       out.approvalTtlMs = argv[++i];
+    } else if (arg === '--sensitive-patterns' && i + 1 < argv.length) {
+      if (!out.sensitivePatterns) out.sensitivePatterns = [];
+      out.sensitivePatterns.push(argv[++i]);
     }
   }
   return out;
+}
+
+/**
+ * 解析追加的敏感窗口匹配规则清单（支持逗号分隔字符串、JSON 字符串数组或字符串数组）。
+ */
+export function parseSensitivePatterns(raw) {
+  if (raw === undefined || raw === null) return [];
+
+  const items = [];
+  const collectString = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('[')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error(`非法 sensitivePatterns 配置: ${String(value)}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error(`非法 sensitivePatterns 配置: ${String(value)}`);
+      }
+      for (const entry of parsed) {
+        if (typeof entry !== 'string') {
+          throw new Error(`非法 sensitivePatterns 配置: 数组元素必须为字符串`);
+        }
+        const cleaned = entry.trim();
+        if (cleaned) items.push(cleaned);
+      }
+      return;
+    }
+    for (const part of trimmed.split(',')) {
+      const cleaned = part.trim();
+      if (cleaned) items.push(cleaned);
+    }
+  };
+
+  if (typeof raw === 'string') {
+    collectString(raw);
+  } else if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry !== 'string') {
+        throw new Error(`非法 sensitivePatterns 配置: 元素必须为字符串`);
+      }
+      collectString(entry);
+    }
+  } else {
+    throw new Error(`非法 sensitivePatterns 配置: ${String(raw)}`);
+  }
+
+  return Array.from(new Set(items));
 }
 
 /**
@@ -204,6 +258,10 @@ export function loadConfig({
     throw new Error(`非法 approvalTtlMs 配置: ${String(rawApprovalTtl)}`);
   }
 
+  const rawSensitivePatterns =
+    cli.sensitivePatterns ?? env.DESKTOP_HAND_SENSITIVE_PATTERNS;
+  const sensitivePatterns = parseSensitivePatterns(rawSensitivePatterns);
+
   return {
     version: DAEMON_VERSION,
     bind,
@@ -212,5 +270,6 @@ export function loadConfig({
     logFile,
     indicatorIdleTimeoutMs: Math.floor(indicatorIdleTimeoutMs),
     approvalTtlMs: Math.floor(approvalTtlMs),
+    sensitivePatterns,
   };
 }

@@ -184,6 +184,10 @@ describe('Flick MCP server', () => {
         assert.equal(tool.inputSchema.type, 'object');
       }
 
+      const obsTool = listResp.result.tools.find((t) => t.name === 'flick_observe');
+      assert.match(obsTool.description, /遮蔽/);
+      assert.match(obsTool.description, /打码/);
+
       const actTool = listResp.result.tools.find((t) => t.name === 'flick_act');
       assert.match(actTool.description, /expect/);
       assert.match(actTool.description, /防错/);
@@ -332,6 +336,96 @@ describe('Flick MCP server', () => {
       // 确认 token 从未泄露到 stdout 或 stderr
       assert.equal(client.rawStdoutLines.join('\n').includes(token), false);
       assert.equal(client.getStderr().includes(token), false);
+    } finally {
+      await client.close();
+      await stub.close();
+    }
+  });
+
+  it('flick_observe 透传 masked 字段并在遮蔽时注明「已遮蔽」与命中类别', async () => {
+    const token = 'secret-masked-observe-token';
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest(req) {
+        if (req.method === 'POST' && req.url === '/v1/observe') {
+          if (req.body.window === '9001:9002') {
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                observationId: 'obs_masked_1',
+                window: { hwnd: 9001, pid: 9002, title: '中国工商银行', process: 'msedge.exe' },
+                controls: [
+                  { id: 'c1', role: 'edit', name: '', rect: { x: 10, y: 20, width: 120, height: 28 } },
+                ],
+                truncated: false,
+                masked: true,
+                reason: 'banking_payment',
+                ...(req.body.screenshot ? { screenshot: { format: 'png', data: 'iVBORw0KGgo=' } } : {}),
+              },
+            };
+          }
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              observationId: 'obs_normal_1',
+              window: { hwnd: 100, pid: 200, title: '记事本', process: 'notepad.exe' },
+              controls: [{ id: 'c1', role: 'button', name: '确定', rect: { x: 0, y: 0, width: 60, height: 24 } }],
+              truncated: false,
+              masked: false,
+            },
+          };
+        }
+        return { statusCode: 404, body: { ok: false, error: 'not_found' } };
+      },
+    });
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+    });
+
+    try {
+      // 1. 敏感窗口（不带截图）：文本注明「已遮蔽」并透传 masked:true 与 reason
+      const maskedRes = await client.request('tools/call', {
+        name: 'flick_observe',
+        arguments: { window: '9001:9002', screenshot: false },
+      });
+      assert.equal(maskedRes.result.isError, false);
+      assert.equal(maskedRes.result.content.length, 1);
+      const maskedText = maskedRes.result.content[0].text;
+      assert.match(maskedText, /已遮蔽/);
+      assert.match(maskedText, /banking_payment/);
+      assert.match(maskedText, /"masked":\s*true/);
+      assert.match(maskedText, /"reason":\s*"banking_payment"/);
+
+      // 2. 敏感窗口（带截图）：文本注明「已遮蔽」且附带打码后的 image 块
+      const maskedShotRes = await client.request('tools/call', {
+        name: 'flick_observe',
+        arguments: { window: '9001:9002', screenshot: true },
+      });
+      assert.equal(maskedShotRes.result.isError, false);
+      assert.equal(maskedShotRes.result.content.length, 2);
+      assert.match(maskedShotRes.result.content[0].text, /已遮蔽/);
+      assert.match(maskedShotRes.result.content[0].text, /截图已整窗打码/);
+      assert.match(maskedShotRes.result.content[0].text, /"masked":\s*true/);
+      assert.equal(maskedShotRes.result.content[1].type, 'image');
+      assert.equal(maskedShotRes.result.content[1].mimeType, 'image/png');
+      assert.equal(maskedShotRes.result.content[1].data, 'iVBORw0KGgo=');
+
+      // 3. 普通窗口：不加遮蔽提示，保持纯 JSON 并透传 masked:false
+      const normalRes = await client.request('tools/call', {
+        name: 'flick_observe',
+        arguments: { window: '100:200', screenshot: false },
+      });
+      assert.equal(normalRes.result.isError, false);
+      const normalText = normalRes.result.content[0].text;
+      assert.equal(normalText.includes('已遮蔽'), false);
+      const parsedNormal = JSON.parse(normalText);
+      assert.equal(parsedNormal.masked, false);
+      assert.equal('reason' in parsedNormal, false);
     } finally {
       await client.close();
       await stub.close();

@@ -3,6 +3,7 @@ import { createNative } from './native.mjs';
 
 const MAX_CAPTURE_DIM = 8192;
 export const MAX_LONG_EDGE = 1280;
+export const DEFAULT_MASK_COLOR = Object.freeze({ r: 24, g: 24, b: 28 });
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -172,7 +173,87 @@ export function encodePngFromBgra(width, height, bgra) {
 }
 
 /**
- * 创建截图器。截图全程驻留内存，降采样（最长边上限 1280）后编码为 PNG base64，严禁落盘。
+ * 生成指定尺寸的纯色 32bpp BGRA 缓冲区（用于敏感窗口整图打码，绝不读取原像素、不落盘）。
+ */
+export function fillSolidBgra(width, height, color = DEFAULT_MASK_COLOR) {
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`非法图像尺寸: ${w}x${h}`);
+  }
+  const r = (color?.r ?? DEFAULT_MASK_COLOR.r) & 0xff;
+  const g = (color?.g ?? DEFAULT_MASK_COLOR.g) & 0xff;
+  const b = (color?.b ?? DEFAULT_MASK_COLOR.b) & 0xff;
+  const pixel = Buffer.from([b, g, r, 255]);
+  const out = Buffer.allocUnsafe(w * h * 4);
+  out.fill(pixel);
+  return out;
+}
+
+/**
+ * 对 top-down 32bpp BGRA 像素缓冲区中的指定矩形区域（图像相对坐标）做纯色像素覆盖。
+ * 不修改原缓冲区；若所有矩形均无有效交集则直接返回原缓冲区。
+ */
+export function maskBgraRects(width, height, bgra, rects = [], color = DEFAULT_MASK_COLOR) {
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`非法图像尺寸: ${w}x${h}`);
+  }
+  if (!Buffer.isBuffer(bgra) || bgra.length < w * h * 4) {
+    throw new Error('BGRA 缓冲区长度不足');
+  }
+
+  const clipped = [];
+  for (const rect of Array.isArray(rects) ? rects : []) {
+    if (!rect || typeof rect !== 'object') continue;
+    const rx = Number(rect.x);
+    const ry = Number(rect.y);
+    const rw = Number(rect.width);
+    const rh = Number(rect.height);
+    if (
+      !Number.isFinite(rx) ||
+      !Number.isFinite(ry) ||
+      !Number.isFinite(rw) ||
+      !Number.isFinite(rh) ||
+      rw <= 0 ||
+      rh <= 0
+    ) {
+      continue;
+    }
+    const x0 = Math.max(0, Math.min(w, Math.floor(rx)));
+    const y0 = Math.max(0, Math.min(h, Math.floor(ry)));
+    const x1 = Math.max(0, Math.min(w, Math.ceil(rx + rw)));
+    const y1 = Math.max(0, Math.min(h, Math.ceil(ry + rh)));
+    if (x1 > x0 && y1 > y0) {
+      clipped.push({ x0, y0, x1, y1 });
+    }
+  }
+
+  if (clipped.length === 0) {
+    return bgra;
+  }
+
+  const r = (color?.r ?? DEFAULT_MASK_COLOR.r) & 0xff;
+  const g = (color?.g ?? DEFAULT_MASK_COLOR.g) & 0xff;
+  const b = (color?.b ?? DEFAULT_MASK_COLOR.b) & 0xff;
+  const pixel = Buffer.from([b, g, r, 255]);
+  const out = Buffer.from(bgra.subarray(0, w * h * 4));
+  const rowBytes = w * 4;
+
+  for (const { x0, y0, x1, y1 } of clipped) {
+    for (let py = y0; py < y1; py++) {
+      const start = py * rowBytes + x0 * 4;
+      const end = py * rowBytes + x1 * 4;
+      out.fill(pixel, start, end);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 创建截图器。截图全程驻留内存，按需在像素层打码并降采样（最长边上限 1280）后编码为 PNG base64，严禁落盘。
  */
 export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = {}) {
   let resolvedNative = native;
@@ -184,7 +265,7 @@ export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = 
   };
 
   return {
-    captureRegion(region) {
+    captureRegion(region, options = {}) {
       if (!region || typeof region !== 'object') {
         throw new Error('缺少有效的截图区域 region');
       }
@@ -204,8 +285,53 @@ export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = 
       ) {
         throw new Error(`非法截图区域: ${JSON.stringify(region)}`);
       }
+      const maskAll = Boolean(options?.maskAll);
+      const maskColor = options?.maskColor ?? DEFAULT_MASK_COLOR;
       const raw = getNative().captureBitmapBGRA({ x, y, width, height });
-      const scaled = downsampleBgra(raw.width, raw.height, raw.bgra, maxLongEdge);
+
+      let scaled;
+      if (maskAll) {
+        const rawW = Math.floor(raw.width);
+        const rawH = Math.floor(raw.height);
+        if (rawW <= 0 || rawH <= 0) {
+          throw new Error(`非法图像尺寸: ${rawW}x${rawH}`);
+        }
+        const limit = Math.max(1, Math.floor(maxLongEdge));
+        let dstW = rawW;
+        let dstH = rawH;
+        if (Math.max(rawW, rawH) > limit) {
+          if (rawW >= rawH) {
+            dstW = limit;
+            dstH = Math.max(1, Math.round((rawH * limit) / rawW));
+          } else {
+            dstH = limit;
+            dstW = Math.max(1, Math.round((rawW * limit) / rawH));
+          }
+        }
+        scaled = {
+          width: dstW,
+          height: dstH,
+          bgra: fillSolidBgra(dstW, dstH, maskColor),
+        };
+      } else {
+        let bgra = raw.bgra;
+        const rawMaskRects = Array.isArray(options?.maskRects) ? options.maskRects : [];
+        if (rawMaskRects.length > 0) {
+          const scaleX = raw.width / width;
+          const scaleY = raw.height / height;
+          const relativeRects = rawMaskRects
+            .filter((r) => r && typeof r === 'object')
+            .map((r) => ({
+              x: (r.x - x) * scaleX,
+              y: (r.y - y) * scaleY,
+              width: r.width * scaleX,
+              height: r.height * scaleY,
+            }));
+          bgra = maskBgraRects(raw.width, raw.height, bgra, relativeRects, maskColor);
+        }
+        scaled = downsampleBgra(raw.width, raw.height, bgra, maxLongEdge);
+      }
+
       const pngBuf = encodePngFromBgra(scaled.width, scaled.height, scaled.bgra);
       return {
         format: 'png',

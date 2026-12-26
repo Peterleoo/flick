@@ -50,9 +50,14 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 - **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
 - **焦点守卫**：type/key 前核对前台窗口与子焦点，焦点被切走就阻止输入；click/key/wait 后刷新快照，合法焦点变化不误拦。
 - **脱敏与日志**：密码控件不读 Name/Value；type 日志只记长度；token 不进日志；截图不落盘。
+- **observe 数据出口遮蔽**：
+  - **敏感窗口默认遮蔽**：窗口进程名或标题命中默认敏感清单——密码管理器（1Password / Bitwarden / KeePass 等，类别 `password_manager`）、银行/支付（`bank` / 银行 / 网银 / 支付 / 支付宝 / 微信支付 / Alipay / PayPal / 收银台等，类别 `banking_payment`）、凭据/密码/口令（`credential` / 凭据 / `password` / 密码 / 口令等，类别 `credential`），或命中追加配置（类别 `custom_pattern`）时，`POST /v1/observe` 返回 `masked: true` 与 `reason`（仅说明命中类别，不含敏感原文）、`controls` 只保留 `id`/`role`/`rect` 且 `name` 清空，带 `screenshot: true` 时在 capture 像素层整窗纯色打码（全程内存处理，绝不落盘原图）。
+  - **密码控件截图局部打码**：普通窗口（`masked: false`）不受影响；若窗口内存在密码/敏感控件且请求了 `screenshot: true`，capture 层会在降采样与 PNG 编码前将所有密码控件 `rect` 区域纯色像素覆盖（即使节点数超 `maxNodes` 截断也会覆盖），原图不落盘。
+  - **可配置追加清单（`sensitivePatterns`）**：通过环境变量 `DESKTOP_HAND_SENSITIVE_PATTERNS`（逗号分隔或 JSON 字符串数组）或启动参数 `--sensitive-patterns <patterns>` 追加额外敏感窗口匹配关键词（保留内置默认清单，不覆盖）。
+  - **客户端透传**：Python helper 原样透传 `masked` / `reason` 字段；MCP `flick_observe` 透传 `masked` / `reason` 并在已遮蔽时于输出头部明确注明「已遮蔽」及命中类别。
 - **网络边界**：只绑 Tailscale 私网地址，错 token 一律 401，非 tailnet 直连不可达。
 
-已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：observe 敏感窗口遮蔽、防 prompt injection 标记、应用 allowlist、token 轮换、日志哈希链待补；高风险动作在权限收窄完成前不托付。
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：防 prompt injection 标记、应用 allowlist、token 轮换、日志哈希链待补；高风险动作在权限收窄完成前不托付。
 
 ## 来源与许可
 

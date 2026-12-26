@@ -38,7 +38,13 @@ async function main() {
   });
   const uia = createUiaProvider();
   const capture = createCapturer({ native });
-  const observer = createObserver({ native, uia, capture, safety });
+  const observer = createObserver({
+    native,
+    uia,
+    capture,
+    safety,
+    sensitivePatterns: config.sensitivePatterns,
+  });
   const injector = createInjector({ native, safety });
   const actRunner = createActRunner({ observer, injector, safety, native, indicator });
   const windowManager = createWindowManager({ native, safety, observer });
@@ -67,6 +73,9 @@ async function main() {
   console.log(`[desktop-hand] 配对 Token: ${token}`);
   console.log(`[desktop-hand] 动作日志: ${config.logFile}`);
   console.log(`[desktop-hand] 被控提示空闲保持: ${config.indicatorIdleTimeoutMs}ms`);
+  if (config.sensitivePatterns.length > 0) {
+    console.log(`[desktop-hand] 追加敏感窗口规则数: ${config.sensitivePatterns.length}`);
+  }
 
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
