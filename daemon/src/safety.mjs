@@ -280,6 +280,7 @@ export class SafetyManager {
     native = null,
     logFile = null,
     logSink = null,
+    indicator = null,
     syntheticGraceMs = 400,
     userIdleThresholdMs = 1500,
     nowFn = () => Date.now(),
@@ -287,6 +288,7 @@ export class SafetyManager {
     this.native = native;
     this.logFile = logFile;
     this.logSink = logSink;
+    this.indicator = indicator;
     this.syntheticGraceMs = syntheticGraceMs;
     this.userIdleThresholdMs = userIdleThresholdMs;
     this.nowFn = nowFn;
@@ -307,6 +309,17 @@ export class SafetyManager {
 
   pendingCount() {
     return this.pendingApprovals.size;
+  }
+
+  /**
+   * 获取最近一条待审批记录的 goal（供提示层在多审批队列中保持文案）。
+   */
+  getLatestPendingGoal() {
+    let latest = '';
+    for (const record of this.pendingApprovals.values()) {
+      latest = record.goal ?? '';
+    }
+    return latest;
   }
 
   /**
@@ -442,6 +455,7 @@ export class SafetyManager {
       reason,
       clearedPending: cleared,
     });
+    this.indicator?.setState('stopped');
     return { stopped: true, clearedPending: cleared };
   }
 
@@ -454,6 +468,7 @@ export class SafetyManager {
       tool: 'resume',
       result: 'resumed',
     });
+    this.indicator?.setState('idle');
     return { stopped: false };
   }
 
@@ -481,6 +496,7 @@ export class SafetyManager {
       steps,
       highRiskSteps,
     });
+    this.indicator?.setState('approval', goal);
     return {
       batchId,
       goal,

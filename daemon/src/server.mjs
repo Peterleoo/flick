@@ -54,10 +54,22 @@ export function createDaemonServer({
   observer,
   actRunner,
   windowManager,
+  indicator = safety?.indicator ?? null,
   startTimeMs = Date.now(),
 } = {}) {
   if (typeof token !== 'string' || !token) {
     throw new Error('启动 HTTP 服务必须提供有效的 Bearer token');
+  }
+
+  function syncPostResolutionIndicator() {
+    if (!indicator) return;
+    if (safety?.isStopped?.()) {
+      indicator.setState('stopped');
+    } else if ((safety?.pendingCount?.() ?? 0) > 0) {
+      indicator.setState('approval', safety?.getLatestPendingGoal?.() ?? '');
+    } else {
+      indicator.setState('idle');
+    }
   }
 
   return http.createServer(async (req, res) => {
@@ -119,6 +131,7 @@ export function createDaemonServer({
             goal: pending.goal,
             result: 'rejected',
           });
+          syncPostResolutionIndicator();
           sendJson(res, 200, { ok: true, batchId: body.batchId, approved: false });
           return;
         }
@@ -136,8 +149,13 @@ export function createDaemonServer({
           return;
         }
         if (pending.kind === 'window') {
-          const result = await windowManager.handle(pending.payload, { approved: true });
-          sendJson(res, result.statusCode, result.body);
+          indicator?.setState('acting', pending.goal ?? '');
+          try {
+            const result = await windowManager.handle(pending.payload, { approved: true });
+            sendJson(res, result.statusCode, result.body);
+          } finally {
+            syncPostResolutionIndicator();
+          }
           return;
         }
         throw new HttpError(500, `未知待审批类型: ${pending.kind}`);
@@ -154,6 +172,9 @@ export function createDaemonServer({
         const body = await readJsonBody(req);
         const clear = body.clear === undefined ? true : Boolean(body.clear);
         const out = safety.stop({ clear, reason: 'api_stop' });
+        if (indicator && indicator !== safety?.indicator) {
+          indicator.setState('stopped');
+        }
         sendJson(res, 200, {
           ok: true,
           stopped: out.stopped,
@@ -165,6 +186,9 @@ export function createDaemonServer({
 
       if (method === 'POST' && pathname === '/v1/resume') {
         const out = safety.resume();
+        if (indicator && indicator !== safety?.indicator) {
+          indicator.setState('idle');
+        }
         sendJson(res, 200, { ok: true, stopped: out.stopped });
         return;
       }

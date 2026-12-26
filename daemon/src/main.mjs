@@ -9,6 +9,7 @@ import { createObserver } from './observe.mjs';
 import { createInjector } from './inject.mjs';
 import { createActRunner } from './act.mjs';
 import { createWindowManager } from './window.mjs';
+import { createIndicator } from './indicator.mjs';
 import { createDaemonServer, listenDaemonServer } from './server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -20,20 +21,22 @@ async function main() {
   const config = loadConfig({ daemonDir: DAEMON_DIR });
   const { token, created, tokenFile } = loadOrCreateToken(config.tokenFile);
 
-  // 2. 初始化原生层并设置 DPI 感知（全程物理像素坐标）
+  // 2. 初始化原生层、设置 DPI 感知并启动被控提示（系统托盘常驻）
   const native = createNative();
   const dpi = native.setDpiAware();
+  const indicator = createIndicator({ native });
 
   // 3. 组装各层模块
   const safety = new SafetyManager({
     native,
     logFile: config.logFile,
+    indicator,
   });
   const uia = createUiaProvider();
   const capture = createCapturer({ native });
   const observer = createObserver({ native, uia, capture, safety });
   const injector = createInjector({ native, safety });
-  const actRunner = createActRunner({ observer, injector, safety, native });
+  const actRunner = createActRunner({ observer, injector, safety, native, indicator });
   const windowManager = createWindowManager({ native, safety });
 
   // 4. 启动 HTTP 服务与 Esc 急停轮询
@@ -44,6 +47,7 @@ async function main() {
     observer,
     actRunner,
     windowManager,
+    indicator,
   });
 
   const addr = await listenDaemonServer(server, {
@@ -62,6 +66,7 @@ async function main() {
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
     safety.stopEscPolling();
+    indicator.dispose();
     server.close(() => {
       process.exit(0);
     });
@@ -69,6 +74,7 @@ async function main() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('exit', () => indicator.dispose());
 }
 
 main().catch((err) => {

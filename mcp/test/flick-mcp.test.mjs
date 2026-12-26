@@ -1,0 +1,464 @@
+/**
+ * Flick MCP server 单元测试（使用 Node 内置 node:test + 本地 stub HTTP daemon）。
+ * 覆盖：
+ * 1. MCP stdio 握手（initialize / notifications/initialized / ping）
+ * 2. tools/list 完整工具面与 schema
+ * 3. tools/call 转发（status / observe 含截图 / act / window / approve / stop / resume）
+ * 4. 高风险 act 与 window(close) 的 HTTP 202 挂起审批透传（绝不自动批准）
+ * 5. Token 读取优先级（FLICK_TOKEN 优先于 ~/.config/flick/token，且不泄露至 stdout/stderr）
+ * 6. daemon 不可达时返回 isError 清晰错误，且 MCP 进程不崩溃
+ */
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadToken, PROTOCOL_VERSION, SERVER_INFO } from '../flick-mcp.mjs';
+
+const MCP_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'flick-mcp.mjs');
+
+/**
+ * 启动本地 stub HTTP 服务模拟 Flick daemon，记录收到的所有请求。
+ */
+async function startStubDaemon({ expectedToken, onRequest } = {}) {
+  const requests = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const body = rawBody ? JSON.parse(rawBody) : null;
+
+    const record = {
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization ?? '',
+      body,
+    };
+    requests.push(record);
+
+    if (expectedToken && record.authorization !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+
+    const reply = (await onRequest?.(record)) ?? { statusCode: 200, body: { ok: true } };
+    res.writeHead(reply.statusCode ?? 200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(reply.body ?? {}));
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  return {
+    port,
+    requests,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+/**
+ * 启动子进程运行 mcp/flick-mcp.mjs，提供按行收发 JSON-RPC 的辅助句柄。
+ */
+function spawnMcpClient(extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  // 显式传 undefined 的 key 从子进程环境中剔除
+  for (const [k, v] of Object.entries(extraEnv)) {
+    if (v === undefined) delete env[k];
+  }
+
+  const child = spawn(process.execPath, [MCP_ENTRY], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const pending = new Map();
+  const unsolicited = [];
+  const rawStdoutLines = [];
+  const stderrChunks = [];
+
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    rawStdoutLines.push(line);
+    const msg = JSON.parse(line);
+    if (Object.prototype.hasOwnProperty.call(msg, 'id') && pending.has(msg.id)) {
+      const { resolve } = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg);
+    } else {
+      unsolicited.push(msg);
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderrChunks.push(chunk.toString('utf8'));
+  });
+
+  let nextId = 1;
+
+  return {
+    child,
+    rawStdoutLines,
+    unsolicited,
+    getStderr: () => stderrChunks.join(''),
+    request(method, params) {
+      const id = nextId++;
+      const payload = { jsonrpc: '2.0', id, method };
+      if (params !== undefined) payload.params = params;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`等待 MCP 响应超时: ${method} (id=${id})`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          },
+        });
+        child.stdin.write(`${JSON.stringify(payload)}\n`);
+      });
+    },
+    notify(method, params) {
+      const payload = { jsonrpc: '2.0', method };
+      if (params !== undefined) payload.params = params;
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+    },
+    async close() {
+      child.stdin.end();
+      await new Promise((resolve) => {
+        if (child.exitCode !== null) {
+          resolve();
+          return;
+        }
+        child.once('exit', resolve);
+      });
+      rl.close();
+    },
+  };
+}
+
+describe('Flick MCP server', () => {
+  it('完成 initialize 握手、notifications/initialized 静默消费、ping 与 tools/list', async () => {
+    const client = spawnMcpClient({ FLICK_TOKEN: 'test-token-handshake' });
+    try {
+      const initResp = await client.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      });
+
+      assert.equal(initResp.jsonrpc, '2.0');
+      assert.equal(initResp.result.protocolVersion, PROTOCOL_VERSION);
+      assert.deepEqual(initResp.result.serverInfo, SERVER_INFO);
+      assert.equal(initResp.result.serverInfo.name, 'flick');
+      assert.ok(initResp.result.capabilities.tools);
+
+      // 通知消息不应产生任何回包
+      client.notify('notifications/initialized', {});
+
+      const pingResp = await client.request('ping');
+      assert.deepEqual(pingResp.result, {});
+      assert.equal(client.unsolicited.length, 0);
+
+      const listResp = await client.request('tools/list');
+      const names = listResp.result.tools.map((t) => t.name);
+      assert.deepEqual(names, [
+        'flick_status',
+        'flick_observe',
+        'flick_act',
+        'flick_window',
+        'flick_approve',
+        'flick_stop',
+        'flick_resume',
+      ]);
+
+      for (const tool of listResp.result.tools) {
+        assert.equal(typeof tool.description, 'string');
+        assert.ok(tool.description.length > 0, `${tool.name} 缺少 description`);
+        assert.equal(tool.inputSchema.type, 'object');
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('正确转发全部 7 个工具到 daemon HTTP API 并处理截图与参数映射', async () => {
+    const token = 'secret-forward-token-9981';
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest(req) {
+        if (req.method === 'GET' && req.url === '/v1/status') {
+          return {
+            statusCode: 200,
+            body: { ok: true, version: '0.1.0', busy: false, stopped: false, pendingApprovals: 0, uptimeSec: 42 },
+          };
+        }
+        if (req.method === 'POST' && req.url === '/v1/observe') {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              observationId: 'obs_1',
+              window: { hwnd: 100, pid: 200, title: '记事本' },
+              controls: [{ id: 'c1', role: 'button', name: '确定' }],
+              truncated: false,
+              screenshot: req.body.screenshot ? { format: 'png', data: 'iVBORw0KGgo=' } : undefined,
+            },
+          };
+        }
+        if (req.method === 'POST' && req.url === '/v1/act') {
+          return {
+            statusCode: 200,
+            body: { ok: true, dryRun: Boolean(req.body.dryRun), results: [{ index: 0, ok: true }] },
+          };
+        }
+        if (req.method === 'POST' && req.url === '/v1/window') {
+          return { statusCode: 200, body: { ok: true, windows: [{ hwnd: 100, pid: 200, title: '记事本' }] } };
+        }
+        if (req.method === 'POST' && req.url === '/v1/approve') {
+          return { statusCode: 200, body: { ok: true, batchId: req.body.batchId, approved: req.body.approve } };
+        }
+        if (req.method === 'POST' && req.url === '/v1/stop') {
+          return { statusCode: 200, body: { ok: true, stopped: true, clearedPending: 1, pendingApprovals: 0 } };
+        }
+        if (req.method === 'POST' && req.url === '/v1/resume') {
+          return { statusCode: 200, body: { ok: true, stopped: false } };
+        }
+        return { statusCode: 404, body: { ok: false, error: 'not_found' } };
+      },
+    });
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+    });
+
+    try {
+      // 1. flick_status
+      const statusRes = await client.request('tools/call', { name: 'flick_status', arguments: {} });
+      assert.equal(statusRes.result.isError, false);
+      assert.equal(JSON.parse(statusRes.result.content[0].text).uptimeSec, 42);
+
+      // 2. flick_observe（含截图，检查返回 text + image 两个内容块）
+      const obsRes = await client.request('tools/call', {
+        name: 'flick_observe',
+        arguments: { window: '100:200', screenshot: true, maxNodes: 80 },
+      });
+      assert.equal(obsRes.result.isError, false);
+      assert.equal(obsRes.result.content.length, 2);
+      assert.equal(obsRes.result.content[1].type, 'image');
+      assert.equal(obsRes.result.content[1].mimeType, 'image/png');
+      assert.equal(obsRes.result.content[1].data, 'iVBORw0KGgo=');
+
+      // 3. flick_act（含 goal / dryRun / risk）
+      const actRes = await client.request('tools/call', {
+        name: 'flick_act',
+        arguments: {
+          actions: [{ type: 'click', target: { control: 'c1' } }],
+          goal: '点击确定',
+          dryRun: true,
+          risk: 'medium',
+        },
+      });
+      assert.equal(actRes.result.isError, false);
+      const actReq = stub.requests.find((r) => r.url === '/v1/act');
+      assert.deepEqual(actReq.body, {
+        actions: [{ type: 'click', target: { control: 'c1' } }],
+        goal: '点击确定',
+        dryRun: true,
+        risk: 'medium',
+      });
+
+      // 4. flick_window
+      const winRes = await client.request('tools/call', {
+        name: 'flick_window',
+        arguments: { op: 'launch', path: 'notepad.exe', args: ['a.txt'] },
+      });
+      assert.equal(winRes.result.isError, false);
+      const winReq = stub.requests.find((r) => r.url === '/v1/window');
+      assert.deepEqual(winReq.body, { op: 'launch', path: 'notepad.exe', args: ['a.txt'] });
+
+      // 5. flick_approve（验证 MCP 参数 approved 映射为 daemon 字段 approve）
+      const aprRes = await client.request('tools/call', {
+        name: 'flick_approve',
+        arguments: { batchId: 'apr_deadbeef', approved: true },
+      });
+      assert.equal(aprRes.result.isError, false);
+      const aprReq = stub.requests.find((r) => r.url === '/v1/approve');
+      assert.deepEqual(aprReq.body, { batchId: 'apr_deadbeef', approve: true });
+
+      // 6. flick_stop & flick_resume 直通
+      const stopRes = await client.request('tools/call', {
+        name: 'flick_stop',
+        arguments: { clear: true },
+      });
+      assert.equal(stopRes.result.isError, false);
+      assert.equal(JSON.parse(stopRes.result.content[0].text).stopped, true);
+
+      const resumeRes = await client.request('tools/call', {
+        name: 'flick_resume',
+        arguments: {},
+      });
+      assert.equal(resumeRes.result.isError, false);
+      assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
+
+      // 确认 token 从未泄露到 stdout 或 stderr
+      assert.equal(client.rawStdoutLines.join('\n').includes(token), false);
+      assert.equal(client.getStderr().includes(token), false);
+    } finally {
+      await client.close();
+      await stub.close();
+    }
+  });
+
+  it('高风险 act 返回 202 挂起时明确告知 batchId 与需 flick_approve，且绝不自动批准', async () => {
+    const token = 'secret-202-token';
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest(req) {
+        if (req.url === '/v1/act') {
+          return {
+            statusCode: 202,
+            body: {
+              ok: false,
+              pendingApproval: {
+                batchId: 'apr_highrisk_001',
+                goal: '点击发送按钮',
+                steps: [{ type: 'click', target: { control: 'c9', name: '发送' } }],
+                highRiskSteps: [0],
+              },
+            },
+          };
+        }
+        return { statusCode: 200, body: { ok: true } };
+      },
+    });
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+    });
+
+    try {
+      const res = await client.request('tools/call', {
+        name: 'flick_act',
+        arguments: {
+          actions: [{ type: 'click', target: { control: 'c9' } }],
+          goal: '点击发送按钮',
+          risk: 'high',
+        },
+      });
+
+      assert.equal(res.result.isError, false);
+      const text = res.result.content[0].text;
+      assert.match(text, /apr_highrisk_001/);
+      assert.match(text, /已挂起待审批/);
+      assert.match(text, /flick_approve/);
+
+      // 严格校验：MCP server 绝不擅自发起 /v1/approve 请求
+      assert.equal(stub.requests.filter((r) => r.url === '/v1/approve').length, 0);
+      assert.equal(stub.requests.length, 1);
+    } finally {
+      await client.close();
+      await stub.close();
+    }
+  });
+
+  it('token 读取遵循 FLICK_TOKEN 环境变量优先于 ~/.config/flick/token 文件', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'flick-mcp-test-'));
+    const tokenDir = path.join(tmpHome, '.config', 'flick');
+    fs.mkdirSync(tokenDir, { recursive: true });
+    const fileToken = 'file-token-abcdef123456';
+    const envToken = 'env-token-9876543210ff';
+    fs.writeFileSync(path.join(tokenDir, 'token'), `${fileToken}\n`, 'utf8');
+
+    try {
+      // 1. 单元测试 loadToken 优先级
+      assert.equal(loadToken({ env: { FLICK_TOKEN: envToken, HOME: tmpHome }, homedir: tmpHome }), envToken);
+      assert.equal(loadToken({ env: { HOME: tmpHome }, homedir: tmpHome }), fileToken);
+
+      // 2. 端到端验证：同时存在时使用 envToken
+      let lastAuth = '';
+      const stub = await startStubDaemon({
+        onRequest(req) {
+          lastAuth = req.authorization;
+          return { statusCode: 200, body: { ok: true } };
+        },
+      });
+
+      try {
+        const clientEnvFirst = spawnMcpClient({
+          HOME: tmpHome,
+          FLICK_TARGET_HOST: '127.0.0.1',
+          FLICK_PORT: String(stub.port),
+          FLICK_TOKEN: envToken,
+        });
+        try {
+          const r1 = await clientEnvFirst.request('tools/call', { name: 'flick_status', arguments: {} });
+          assert.equal(r1.result.isError, false);
+          assert.equal(lastAuth, `Bearer ${envToken}`);
+          assert.equal(clientEnvFirst.getStderr().includes(envToken), false);
+        } finally {
+          await clientEnvFirst.close();
+        }
+
+        // 3. 端到端验证：未设 FLICK_TOKEN 时回退读取 ~/.config/flick/token
+        const clientFileFallback = spawnMcpClient({
+          HOME: tmpHome,
+          FLICK_TARGET_HOST: '127.0.0.1',
+          FLICK_PORT: String(stub.port),
+          FLICK_TOKEN: undefined,
+        });
+        try {
+          const r2 = await clientFileFallback.request('tools/call', { name: 'flick_status', arguments: {} });
+          assert.equal(r2.result.isError, false);
+          assert.equal(lastAuth, `Bearer ${fileToken}`);
+          assert.equal(clientFileFallback.getStderr().includes(fileToken), false);
+        } finally {
+          await clientFileFallback.close();
+        }
+      } finally {
+        await stub.close();
+      }
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('daemon 不可达时返回 isError 清晰提示且进程保持存活', async () => {
+    // 临时绑定一个随机端口后立刻关闭，获取保证未被监听的端口
+    const probe = http.createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const closedPort = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(closedPort),
+      FLICK_TOKEN: 'unreachable-test-token',
+    });
+
+    try {
+      const res = await client.request('tools/call', { name: 'flick_status', arguments: {} });
+      assert.equal(res.result.isError, true);
+      const text = res.result.content[0].text;
+      assert.match(text, /不可达/);
+      assert.match(text, /先启动 Flick daemon/);
+
+      // 验证进程未崩溃，仍可正常响应后续 MCP 请求
+      const pingResp = await client.request('ping');
+      assert.deepEqual(pingResp.result, {});
+      assert.equal(client.child.exitCode, null);
+    } finally {
+      await client.close();
+    }
+  });
+});

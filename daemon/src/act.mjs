@@ -258,6 +258,7 @@ export function createActRunner({
   injector,
   safety,
   native,
+  indicator = safety?.indicator ?? null,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   nowFn = () => Date.now(),
 } = {}) {
@@ -403,6 +404,9 @@ export function createActRunner({
           steps: stepsSummary,
           highRiskSteps: riskEval.highRiskSteps,
         });
+        if (indicator && indicator !== safety?.indicator) {
+          indicator.setState('approval', goal);
+        }
         return {
           statusCode: 202,
           body: {
@@ -427,6 +431,7 @@ export function createActRunner({
       let expectedFocus = captureFocusSnapshot();
 
       const abortController = safety.beginBatch();
+      indicator?.setState('acting', goal);
       const results = [];
       let stoppedAt;
       let stopped = false;
@@ -565,6 +570,13 @@ export function createActRunner({
         }
       } finally {
         safety.endBatch(abortController);
+        if (safety.isStopped()) {
+          indicator?.setState('stopped');
+        } else if (safety.pendingCount() > 0) {
+          indicator?.setState('approval', safety.getLatestPendingGoal?.() ?? '');
+        } else {
+          indicator?.setState('idle');
+        }
       }
 
       // 动作后观察并生成控件树 diff 摘要

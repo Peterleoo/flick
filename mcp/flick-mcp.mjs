@@ -1,0 +1,851 @@
+#!/usr/bin/env node
+/**
+ * Flick 本机 MCP Server（stdio 传输，newline-delimited JSON-RPC 2.0，零外部依赖）。
+ *
+ * 设计参考 Valen-Team/open-skydive 的 MCP 工具面思路，协议与安全语义严格按 Flick daemon API 实现：
+ * - stdout 仅输出 MCP JSON-RPC 2.0 消息，诊断日志只走 stderr；
+ * - Bearer token 只从 FLICK_TOKEN 或 ~/.config/flick/token 读取，绝不硬编码、绝不打印到日志；
+ * - 高风险操作返回 HTTP 202 时明确透传 batchId 与「已挂起待审批，需 flick_approve」，绝不自动批准；
+ * - daemon 不可达或发生异常时返回 isError: true 的清晰提示，不崩溃进程。
+ */
+
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+export const PROTOCOL_VERSION = '2024-11-05';
+export const SERVER_INFO = Object.freeze({
+  name: 'flick',
+  version: '0.1.0',
+});
+
+export const DEFAULT_TARGET_HOST = '127.0.0.1';
+export const DEFAULT_PORT = 17890;
+export const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16MB（兼容带 PNG base64 截图的 observe 响应）
+
+/**
+ * MCP 工具定义清单（对应 Flick daemon /v1/* 接口）。
+ */
+export const TOOLS = Object.freeze([
+  {
+    name: 'flick_status',
+    description:
+      '查询本机 Flick daemon 运行状态（版本号、是否用户忙碌、是否急停、待审批批次数与运行时长）。只读低风险操作。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_observe',
+    description:
+      '观察目标窗口的 UIA 控件树（返回带 c1..cN 编号的控件列表，密码控件已自动脱敏）并可选附带降采样 PNG 截图（纯内存不落盘）。只读低风险操作。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        window: {
+          type: 'string',
+          description:
+            '目标窗口："foreground"（默认前台窗口）或 "hwnd:pid" 格式（可先用 flick_window 的 list 获取）。',
+        },
+        screenshot: {
+          type: 'boolean',
+          description: '是否附带目标窗口区域截图（默认 false）。',
+        },
+        maxNodes: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 400,
+          description: '最大返回 UIA 控件节点数（默认 120，上限 400）。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_act',
+    description:
+      '批量执行桌面键鼠动作（最多 32 步，支持控件编号执行前复核与位移重定位、焦点守卫与忙碌让行）。安全语义：命中高风险动作（如发送/删除/付款/支付/提交等按钮、文件管理器 Delete、或显式 risk:"high"）时，daemon 会整批返回 HTTP 202 挂起且不执行任何一步，必须经人工确认后再调用 flick_approve 执行，绝不自动批准。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 32,
+          description: '按顺序执行的动作数组（1..32 步）。',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: [
+                  'click',
+                  'doubleClick',
+                  'rightClick',
+                  'move',
+                  'type',
+                  'key',
+                  'scroll',
+                  'drag',
+                  'wait',
+                  'waitFor',
+                ],
+                description: '动作类型。',
+              },
+              target: {
+                type: 'object',
+                description:
+                  '目标位置：{ "control": "c1" }（优先使用 observe 返回的控件编号）或 { "x": 100, "y": 200 }。',
+                properties: {
+                  control: { type: 'string' },
+                  x: { type: 'number' },
+                  y: { type: 'number' },
+                },
+              },
+              text: {
+                type: 'string',
+                description: 'type 动作要输入的文本（审计日志仅记录长度，不记录明文）。',
+              },
+              keys: {
+                type: 'string',
+                description: 'key 动作按键组合，例如 "ctrl+c"、"enter"、"alt+f4"。',
+              },
+              dx: {
+                type: 'number',
+                description: 'scroll 动作水平滚动量（可选）。',
+              },
+              dy: {
+                type: 'number',
+                description: 'scroll 动作垂直滚动量（正数向上，负数向下）。',
+              },
+              from: {
+                type: 'object',
+                description: 'drag 动作起点坐标 { x, y }。',
+                properties: {
+                  x: { type: 'number' },
+                  y: { type: 'number' },
+                },
+                required: ['x', 'y'],
+              },
+              to: {
+                type: 'object',
+                description: 'drag 动作终点坐标 { x, y }。',
+                properties: {
+                  x: { type: 'number' },
+                  y: { type: 'number' },
+                },
+                required: ['x', 'y'],
+              },
+              ms: {
+                type: 'number',
+                description: 'wait 动作等待毫秒数（0..30000）。',
+              },
+              controlName: {
+                type: 'string',
+                description: 'waitFor 动作等待出现的控件名称（子串或精确匹配）。',
+              },
+              timeoutMs: {
+                type: 'number',
+                description: 'waitFor 动作超时毫秒数（1..30000，默认 5000）。',
+              },
+              risk: {
+                type: 'string',
+                enum: ['low', 'medium', 'high'],
+                description: '单步显式声明风险等级（仅允许向上升级，不可降级 daemon 判定）。',
+              },
+            },
+            required: ['type'],
+          },
+        },
+        goal: {
+          type: 'string',
+          description: '本批操作意图说明（写入审计日志并在桌面状态提示/审批单中展示）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '仅校验参数与评估风险，不执行实际桌面注入（默认 false）。',
+        },
+        risk: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description: '整批显式声明风险等级（仅允许向上升级，不可降级 daemon 判定）。',
+        },
+      },
+      required: ['actions'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_window',
+    description:
+      '管理桌面窗口：list 列出可见窗口（低风险）、focus 切换焦点（低风险）、launch 启动程序（中风险）、close 关闭窗口（高风险）。安全语义：close 会触发 daemon 高风险审批闸并返回 HTTP 202 挂起，需经人工确认后调用 flick_approve 才可执行。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['list', 'focus', 'launch', 'close'],
+          description: '窗口操作类型。',
+        },
+        target: {
+          type: 'string',
+          description: '目标窗口 "hwnd:pid"（op 为 focus 或 close 时必填）。',
+        },
+        path: {
+          type: 'string',
+          description: '待启动程序路径（op 为 launch 时必填）。',
+        },
+        args: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '启动程序的命令行参数数组（op 为 launch 时可选）。',
+        },
+      },
+      required: ['op'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_approve',
+    description:
+      '审批高风险挂起批次（批准执行或拒绝丢弃）。安全语义：高风险操作必须先向用户说明待执行步骤并获得用户明确同意，才可传入 approved: true；切勿未经人工确认自动批准。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batchId: {
+          type: 'string',
+          description: '待审批批次 ID（由 flick_act 或 flick_window(close) 的 202 挂起响应返回）。',
+        },
+        approved: {
+          type: 'boolean',
+          description: 'true 表示批准并执行该批次；false 表示拒绝并取消该批次。',
+        },
+      },
+      required: ['batchId', 'approved'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_stop',
+    description:
+      '触发远程急停：立即中止当前执行中的动作批次并将 daemon 置为急停状态（默认同时清空待审批队列）。紧急安全闸，直通 daemon。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        clear: {
+          type: 'boolean',
+          description: '急停时是否同时清空所有待审批批次（默认 true）。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'flick_resume',
+    description: '解除 Flick daemon 的急停状态，恢复后续桌面操作受理。直通 daemon。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+]);
+
+/**
+ * 仅向 stderr 输出诊断日志，绝不向 stdout 写入非协议内容，也不输出任何敏感 token。
+ */
+function logStderr(message) {
+  process.stderr.write(`[flick-mcp] ${message}\n`);
+}
+
+/**
+ * 解析默认 token 文件路径（~/.config/flick/token）。
+ */
+export function getDefaultTokenPath({ env = process.env, homedir } = {}) {
+  const home = homedir ?? (env.HOME && env.HOME.trim()) ?? os.homedir();
+  return path.join(home, '.config', 'flick', 'token');
+}
+
+/**
+ * 读取 Bearer token：优先 FLICK_TOKEN 环境变量，其次 ~/.config/flick/token。
+ * 绝不硬编码、绝不将 token 内容写入错误消息或日志。
+ */
+export function loadToken({ env = process.env, homedir, tokenFile } = {}) {
+  const envToken = typeof env.FLICK_TOKEN === 'string' ? env.FLICK_TOKEN.trim() : '';
+  if (envToken) {
+    return envToken;
+  }
+
+  const filePath = tokenFile ?? getDefaultTokenPath({ env, homedir });
+  if (fs.existsSync(filePath)) {
+    let raw;
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      throw new Error(
+        `无法读取 Flick token 文件（${filePath}）：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    const fileToken = raw.trim();
+    if (fileToken) {
+      return fileToken;
+    }
+    throw new Error(`Flick token 文件为空（${filePath}），请写入有效配对 token 或设置 FLICK_TOKEN 环境变量。`);
+  }
+
+  throw new Error(
+    `未配置 Flick 认证 token：请设置环境变量 FLICK_TOKEN，或将配对 token 写入 ${filePath}。`
+  );
+}
+
+/**
+ * 解析目标 daemon 地址与超时配置。
+ */
+export function resolveDaemonConfig(env = process.env) {
+  const host =
+    typeof env.FLICK_TARGET_HOST === 'string' && env.FLICK_TARGET_HOST.trim()
+      ? env.FLICK_TARGET_HOST.trim()
+      : DEFAULT_TARGET_HOST;
+
+  const rawPort = typeof env.FLICK_PORT === 'string' ? env.FLICK_PORT.trim() : '';
+  const port = rawPort ? Number(rawPort) : DEFAULT_PORT;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`环境变量 FLICK_PORT 无效（${rawPort}）：必须为 1..65535 的整数。`);
+  }
+
+  const rawTimeout = typeof env.FLICK_TIMEOUT_MS === 'string' ? env.FLICK_TIMEOUT_MS.trim() : '';
+  const parsedTimeout = rawTimeout ? Number(rawTimeout) : DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.floor(parsedTimeout) : DEFAULT_TIMEOUT_MS;
+
+  return { host, port, timeoutMs };
+}
+
+/**
+ * 向本机 Flick daemon 发起 HTTP 请求（直连，不走 HTTP_PROXY）。
+ */
+export function requestDaemon({
+  method,
+  apiPath,
+  body,
+  env = process.env,
+  homedir,
+  tokenFile,
+  timeoutMs: overrideTimeoutMs,
+}) {
+  return new Promise((resolve, reject) => {
+    let config;
+    let token;
+    try {
+      config = resolveDaemonConfig(env);
+      token = loadToken({ env, homedir, tokenFile });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const timeoutMs = overrideTimeoutMs ?? config.timeoutMs;
+    const upperMethod = String(method || 'GET').toUpperCase();
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    };
+
+    let payloadBuf = null;
+    if (upperMethod !== 'GET') {
+      payloadBuf = Buffer.from(JSON.stringify(body ?? {}), 'utf8');
+      headers['Content-Type'] = 'application/json; charset=utf-8';
+      headers['Content-Length'] = payloadBuf.length;
+    }
+
+    let settled = false;
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const finishOk = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const req = http.request(
+      {
+        hostname: config.host,
+        port: config.port,
+        path: apiPath,
+        method: upperMethod,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > MAX_RESPONSE_BYTES) {
+            req.destroy();
+            finishError(new Error(`Flick daemon 响应体超过上限（${MAX_RESPONSE_BYTES} 字节）`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        res.on('end', () => {
+          const rawText = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          if (rawText.trim()) {
+            try {
+              data = JSON.parse(rawText);
+            } catch {
+              data = null;
+            }
+          }
+          finishOk({
+            statusCode: res.statusCode ?? 0,
+            data,
+            rawText,
+            host: config.host,
+            port: config.port,
+          });
+        });
+
+        res.on('error', (err) => {
+          finishError(
+            new Error(
+              `读取 Flick daemon（http://${config.host}:${config.port}${apiPath}）响应失败：${err.message}`
+            )
+          );
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      finishError(
+        new Error(
+          `连接 Flick daemon 超时（http://${config.host}:${config.port}${apiPath}，超时 ${timeoutMs}ms）。请确认 daemon 运行正常。`
+        )
+      );
+    });
+
+    req.on('error', (err) => {
+      const code = err?.code ? ` (${err.code})` : '';
+      finishError(
+        new Error(
+          `Flick daemon 不可达（http://${config.host}:${config.port}${apiPath}）${code}：请先启动 Flick daemon，或检查 FLICK_TARGET_HOST / FLICK_PORT 配置。`
+        )
+      );
+    });
+
+    if (payloadBuf) {
+      req.write(payloadBuf);
+    }
+    req.end();
+  });
+}
+
+function makeTextResult(text, isError = false) {
+  return {
+    content: [{ type: 'text', text }],
+    isError,
+  };
+}
+
+/**
+ * 格式化 daemon HTTP 202 高风险挂起审批响应。
+ * 严格保留安全语义：清晰输出 batchId 与「已挂起待审批，需 flick_approve」，不自动批准。
+ */
+function formatPendingApprovalResult(data) {
+  const pending = data?.pendingApproval ?? {};
+  const batchId = typeof pending.batchId === 'string' && pending.batchId ? pending.batchId : '(未提供)';
+  const lines = [
+    `高风险操作已挂起待审批，需 flick_approve（尚未执行任何步骤）。`,
+    `batchId: ${batchId}`,
+    `安全提示：请先向用户说明高风险操作内容并获得明确确认，再调用 flick_approve（传入 batchId 与 approved: true/false）；切勿自动批准。`,
+    '',
+    '挂起详情：',
+    JSON.stringify(data, null, 2),
+  ];
+  return makeTextResult(lines.join('\n'), false);
+}
+
+/**
+ * 格式化 daemon 非 2xx HTTP 错误为 MCP isError 结果（不泄露 token）。
+ */
+function formatDaemonErrorResult(resp) {
+  const { statusCode, data, rawText } = resp;
+  const detail =
+    (data && typeof data === 'object' && (data.error || data.message)) ||
+    (rawText ? rawText.slice(0, 300) : `HTTP ${statusCode}`);
+
+  if (statusCode === 401) {
+    return makeTextResult(
+      `Flick daemon 鉴权失败（HTTP 401）：请检查环境变量 FLICK_TOKEN 或 ~/.config/flick/token 中的配对 token 是否正确。`,
+      true
+    );
+  }
+  if (statusCode === 409) {
+    return makeTextResult(`Flick daemon 拒绝执行（HTTP 409）：${String(detail)}`, true);
+  }
+  return makeTextResult(`Flick daemon 请求失败（HTTP ${statusCode}）：${String(detail)}`, true);
+}
+
+/**
+ * 格式化 observe 结果：若含 PNG base64 截图，则将元数据放文本块、图像放 MCP image 内容块。
+ */
+function formatObserveResult(data) {
+  if (
+    data &&
+    typeof data === 'object' &&
+    data.screenshot &&
+    typeof data.screenshot === 'object' &&
+    typeof data.screenshot.data === 'string' &&
+    data.screenshot.data.length > 0
+  ) {
+    const format = data.screenshot.format === 'jpeg' ? 'jpeg' : 'png';
+    const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+    const summary = {
+      ...data,
+      screenshot: {
+        format,
+        attachedAsImage: true,
+      },
+    };
+    return {
+      content: [
+        { type: 'text', text: JSON.stringify(summary, null, 2) },
+        { type: 'image', data: data.screenshot.data, mimeType },
+      ],
+      isError: false,
+    };
+  }
+  return makeTextResult(JSON.stringify(data, null, 2), false);
+}
+
+/**
+ * 创建 MCP 请求分发器（可独立单测，也可接入 stdio 循环）。
+ */
+export function createMcpHandler({
+  env = process.env,
+  homedir,
+  tokenFile,
+  requestFn = requestDaemon,
+} = {}) {
+  const callDaemon = (method, apiPath, body) =>
+    requestFn({ method, apiPath, body, env, homedir, tokenFile });
+
+  const toolHandlers = {
+    async flick_status() {
+      const resp = await callDaemon('GET', '/v1/status');
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_observe(args) {
+      const body = {};
+      if (args.window !== undefined) body.window = args.window;
+      if (args.screenshot !== undefined) body.screenshot = Boolean(args.screenshot);
+      if (args.maxNodes !== undefined) body.maxNodes = args.maxNodes;
+
+      const resp = await callDaemon('POST', '/v1/observe', body);
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return formatObserveResult(resp.data ?? {});
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_act(args) {
+      if (!Array.isArray(args.actions) || args.actions.length === 0) {
+        return makeTextResult('参数错误：actions 必须为非空数组（1..32 步）。', true);
+      }
+      const body = { actions: args.actions };
+      if (args.goal !== undefined) body.goal = args.goal;
+      if (args.dryRun !== undefined) body.dryRun = Boolean(args.dryRun);
+      if (args.risk !== undefined) body.risk = args.risk;
+
+      const resp = await callDaemon('POST', '/v1/act', body);
+      if (resp.statusCode === 202) {
+        return formatPendingApprovalResult(resp.data ?? {});
+      }
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_window(args) {
+      const validOps = new Set(['list', 'focus', 'launch', 'close']);
+      if (typeof args.op !== 'string' || !validOps.has(args.op)) {
+        return makeTextResult('参数错误：op 必须为 list、focus、launch 或 close 之一。', true);
+      }
+      const body = { op: args.op };
+      if (args.target !== undefined) body.target = args.target;
+      if (args.path !== undefined) body.path = args.path;
+      if (args.args !== undefined) body.args = args.args;
+
+      const resp = await callDaemon('POST', '/v1/window', body);
+      if (resp.statusCode === 202) {
+        return formatPendingApprovalResult(resp.data ?? {});
+      }
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_approve(args) {
+      if (typeof args.batchId !== 'string' || !args.batchId.trim()) {
+        return makeTextResult('参数错误：batchId 必须为非空字符串。', true);
+      }
+      if (typeof args.approved !== 'boolean') {
+        return makeTextResult('参数错误：approved 必须为布尔值（true 批准 / false 拒绝）。', true);
+      }
+      // daemon /v1/approve 协议字段名为 approve（布尔值）
+      const body = {
+        batchId: args.batchId.trim(),
+        approve: args.approved,
+      };
+      const resp = await callDaemon('POST', '/v1/approve', body);
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_stop(args) {
+      const body = {};
+      if (args.clear !== undefined) body.clear = Boolean(args.clear);
+      const resp = await callDaemon('POST', '/v1/stop', body);
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_resume() {
+      const resp = await callDaemon('POST', '/v1/resume', {});
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+  };
+
+  /**
+   * 处理单条已解析的 JSON-RPC 2.0 消息；通知类消息返回 null（不回包）。
+   */
+  return async function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+    const id = hasId ? msg.id : null;
+
+    if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      if (!hasId) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    const { method, params } = msg;
+
+    // 通知消息（无 id）：按 JSON-RPC 2.0 规范绝不返回响应
+    if (!hasId) {
+      if (method === 'notifications/initialized') {
+        logStderr('收到客户端 notifications/initialized，MCP 会话已就绪');
+      }
+      return null;
+    }
+
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: {
+            tools: {
+              listChanged: false,
+            },
+          },
+          serverInfo: SERVER_INFO,
+        },
+      };
+    }
+
+    if (method === 'ping') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {},
+      };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: TOOLS,
+        },
+      };
+    }
+
+    if (method === 'tools/call') {
+      if (!params || typeof params !== 'object' || typeof params.name !== 'string') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params: 缺少有效的工具名 name' },
+        };
+      }
+      const handler = toolHandlers[params.name];
+      if (!handler) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `未知工具: ${params.name}` },
+        };
+      }
+      const toolArgs = params.arguments ?? {};
+      if (typeof toolArgs !== 'object' || toolArgs === null || Array.isArray(toolArgs)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params: arguments 必须为 JSON 对象' },
+        };
+      }
+
+      try {
+        const result = await handler(toolArgs);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: makeTextResult(message, true),
+        };
+      }
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  };
+}
+
+/**
+ * 启动 stdio MCP 传输主循环（按行读取 JSON-RPC 2.0，响应写 stdout，日志写 stderr）。
+ */
+export function startStdioServer({
+  input = process.stdin,
+  output = process.stdout,
+  env = process.env,
+  homedir,
+  tokenFile,
+} = {}) {
+  const handleMessage = createMcpHandler({ env, homedir, tokenFile });
+  const inFlight = new Set();
+
+  function sendResponse(resp) {
+    if (!resp) return;
+    output.write(`${JSON.stringify(resp)}\n`);
+  }
+
+  const rl = readline.createInterface({
+    input,
+    crlfDelay: Infinity,
+  });
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      sendResponse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error: 非法 JSON' },
+      });
+      return;
+    }
+
+    const task = Promise.resolve()
+      .then(() => handleMessage(msg))
+      .then((resp) => {
+        sendResponse(resp);
+      })
+      .catch((err) => {
+        logStderr(`处理消息时发生未捕获异常：${err instanceof Error ? err.message : String(err)}`);
+        if (msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'id')) {
+          sendResponse({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32603, message: 'Internal error' },
+          });
+        }
+      });
+
+    inFlight.add(task);
+    task.finally(() => {
+      inFlight.delete(task);
+    });
+  });
+
+  return new Promise((resolve) => {
+    rl.on('close', () => {
+      Promise.allSettled(Array.from(inFlight)).then(() => resolve());
+    });
+  });
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  return path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
+}
+
+if (isMainModule()) {
+  process.on('uncaughtException', (err) => {
+    logStderr(`未捕获异常（进程保持存活）：${err instanceof Error ? err.message : String(err)}`);
+  });
+  process.on('unhandledRejection', (reason) => {
+    logStderr(
+      `未处理 Promise 拒绝（进程保持存活）：${reason instanceof Error ? reason.message : String(reason)}`
+    );
+  });
+
+  logStderr('Flick MCP server 已启动（stdio JSON-RPC 2.0）');
+  startStdioServer().catch((err) => {
+    logStderr(`stdio 服务异常退出：${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  });
+}

@@ -71,14 +71,50 @@ const WM_CLOSE = 0x0010;
 const SW_RESTORE = 9;
 const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const SM_CXSCREEN = 0;
+const SM_CYSCREEN = 1;
 const SM_XVIRTUALSCREEN = 76;
 const SM_YVIRTUALSCREEN = 77;
 const SM_CXVIRTUALSCREEN = 78;
 const SM_CYVIRTUALSCREEN = 79;
+const SPI_GETWORKAREA = 0x0030;
 const SRCCOPY = 0x00cc0020;
 const CAPTUREBLT = 0x40000000;
 const DIB_RGB_COLORS = 0;
 const BI_RGB = 0;
+
+// 托盘与分层 overlay 窗口常量
+const HWND_TOPMOST = -1;
+const HWND_MESSAGE = -3;
+const WS_POPUP = 0x80000000;
+const SW_HIDE = 0;
+const SWP_NOSIZE = 0x0001;
+const SWP_NOMOVE = 0x0002;
+const SWP_NOACTIVATE = 0x0010;
+const SWP_SHOWWINDOW = 0x0040;
+const ULW_ALPHA = 0x00000002;
+const AC_SRC_OVER = 0x00;
+const NIM_ADD = 0x00000000;
+const NIM_MODIFY = 0x00000001;
+const NIM_DELETE = 0x00000002;
+const NIF_ICON = 0x00000002;
+const NIF_TIP = 0x00000004;
+const IDI_APPLICATION = 32512;
+const PM_REMOVE = 0x0001;
+const TRANSPARENT = 1;
+const DT_LEFT = 0x00000000;
+const DT_VCENTER = 0x00000004;
+const DT_SINGLELINE = 0x00000020;
+const DT_CALCRECT = 0x00000400;
+const DT_NOPREFIX = 0x00000800;
+const DT_END_ELLIPSIS = 0x00008000;
+const FW_SEMIBOLD = 600;
+const DEFAULT_CHARSET = 1;
+const OUT_DEFAULT_PRECIS = 0;
+const CLIP_DEFAULT_PRECIS = 0;
+const CLEARTYPE_QUALITY = 5;
+const DEFAULT_PITCH = 0;
+const FF_SWISS = 0x20;
 
 let cachedBindings = null;
 
@@ -165,17 +201,84 @@ export function ensureWin32Bindings() {
     biClrImportant: 'uint32',
   });
 
+  const POINT = koffi.struct('POINT', {
+    x: 'int32',
+    y: 'int32',
+  });
+
+  const SIZE = koffi.struct('SIZE', {
+    cx: 'int32',
+    cy: 'int32',
+  });
+
+  const BLENDFUNCTION = koffi.struct('BLENDFUNCTION', {
+    BlendOp: 'uint8',
+    BlendFlags: 'uint8',
+    SourceConstantAlpha: 'uint8',
+    AlphaFormat: 'uint8',
+  });
+
+  const MSG = koffi.struct('MSG', {
+    hwnd: 'uintptr',
+    message: 'uint32',
+    wParam: 'uintptr',
+    lParam: 'intptr',
+    time: 'uint32',
+    pt: POINT,
+  });
+
+  const GUID = koffi.struct('GUID', {
+    Data1: 'uint32',
+    Data2: 'uint16',
+    Data3: 'uint16',
+    Data4: koffi.array('uint8', 8),
+  });
+
+  const NOTIFYICONDATAW = koffi.struct('NOTIFYICONDATAW', {
+    cbSize: 'uint32',
+    hWnd: 'uintptr',
+    uID: 'uint32',
+    uFlags: 'uint32',
+    uCallbackMessage: 'uint32',
+    hIcon: 'uintptr',
+    szTip: koffi.array('uint16', 128),
+    dwState: 'uint32',
+    dwStateMask: 'uint32',
+    szInfo: koffi.array('uint16', 256),
+    uTimeoutOrVersion: 'uint32',
+    szInfoTitle: koffi.array('uint16', 64),
+    dwInfoFlags: 'uint32',
+    guidItem: GUID,
+    hBalloonIcon: 'uintptr',
+  });
+
+  const ICONINFO = koffi.struct('ICONINFO', {
+    fIcon: 'int32',
+    xHotspot: 'uint32',
+    yHotspot: 'uint32',
+    hbmMask: 'uintptr',
+    hbmColor: 'uintptr',
+  });
+
   const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(uintptr hwnd, intptr lParam)');
 
   const user32 = koffi.load('user32.dll');
   const kernel32 = koffi.load('kernel32.dll');
   const dwmapi = koffi.load('dwmapi.dll');
   const gdi32 = koffi.load('gdi32.dll');
+  const shell32 = koffi.load('shell32.dll');
 
   const api = {
     koffi,
     types: {
       RECT,
+      POINT,
+      SIZE,
+      BLENDFUNCTION,
+      MSG,
+      GUID,
+      NOTIFYICONDATAW,
+      ICONINFO,
       LASTINPUTINFO,
       GUITHREADINFO,
       INPUT,
@@ -219,9 +322,36 @@ export function ensureWin32Bindings() {
       SendInput: user32.func('uint32 __stdcall SendInput(uint32 cInputs, INPUT *pInputs, int cbSize)'),
       GetDC: user32.func('uintptr __stdcall GetDC(uintptr hWnd)'),
       ReleaseDC: user32.func('int __stdcall ReleaseDC(uintptr hWnd, uintptr hDC)'),
+      CreateWindowExW: user32.func(
+        'uintptr __stdcall CreateWindowExW(uint32 dwExStyle, str16 lpClassName, str16 lpWindowName, uint32 dwStyle, int X, int Y, int nWidth, int nHeight, intptr hWndParent, uintptr hMenu, uintptr hInstance, uintptr lpParam)'
+      ),
+      DestroyWindow: user32.func('bool __stdcall DestroyWindow(uintptr hWnd)'),
+      SetWindowPos: user32.func(
+        'bool __stdcall SetWindowPos(uintptr hWnd, intptr hWndInsertAfter, int X, int Y, int cx, int cy, uint32 uFlags)'
+      ),
+      UpdateLayeredWindow: user32.func(
+        'bool __stdcall UpdateLayeredWindow(uintptr hWnd, uintptr hdcDst, POINT *pptDst, SIZE *psize, uintptr hdcSrc, POINT *pptSrc, uint32 crKey, BLENDFUNCTION *pblend, uint32 dwFlags)'
+      ),
+      SystemParametersInfoW: user32.func(
+        'bool __stdcall SystemParametersInfoW(uint32 uiAction, uint32 uiParam, _Out_ RECT *pvParam, uint32 fWinIni)'
+      ),
+      FillRect: user32.func('int __stdcall FillRect(uintptr hDC, RECT *lprc, uintptr hbr)'),
+      FrameRect: user32.func('int __stdcall FrameRect(uintptr hDC, RECT *lprc, uintptr hbr)'),
+      DrawTextW: user32.func(
+        'int __stdcall DrawTextW(uintptr hdc, str16 lpchText, int cchText, _Inout_ RECT *lprc, uint32 format)'
+      ),
+      CreateIconIndirect: user32.func('uintptr __stdcall CreateIconIndirect(ICONINFO *piconinfo)'),
+      DestroyIcon: user32.func('bool __stdcall DestroyIcon(uintptr hIcon)'),
+      LoadIconW: user32.func('uintptr __stdcall LoadIconW(uintptr hInstance, uintptr lpIconName)'),
+      PeekMessageW: user32.func(
+        'bool __stdcall PeekMessageW(_Out_ MSG *lpMsg, uintptr hWnd, uint32 wMsgFilterMin, uint32 wMsgFilterMax, uint32 wRemoveMsg)'
+      ),
+      TranslateMessage: user32.func('bool __stdcall TranslateMessage(MSG *lpMsg)'),
+      DispatchMessageW: user32.func('intptr __stdcall DispatchMessageW(MSG *lpMsg)'),
     },
     kernel32: {
       GetTickCount: kernel32.func('uint32 __stdcall GetTickCount()'),
+      GetModuleHandleW: kernel32.func('uintptr __stdcall GetModuleHandleW(str16 lpModuleName)'),
       OpenProcess: kernel32.func(
         'uintptr __stdcall OpenProcess(uint32 dwDesiredAccess, bool bInheritHandle, uint32 dwProcessId)'
       ),
@@ -241,6 +371,15 @@ export function ensureWin32Bindings() {
       CreateCompatibleBitmap: gdi32.func(
         'uintptr __stdcall CreateCompatibleBitmap(uintptr hdc, int cx, int cy)'
       ),
+      CreateBitmap: gdi32.func(
+        'uintptr __stdcall CreateBitmap(int nWidth, int nHeight, uint32 nPlanes, uint32 nBitCount, uint8 *lpBits)'
+      ),
+      CreateSolidBrush: gdi32.func('uintptr __stdcall CreateSolidBrush(uint32 color)'),
+      CreateFontW: gdi32.func(
+        'uintptr __stdcall CreateFontW(int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight, uint32 bItalic, uint32 bUnderline, uint32 bStrikeOut, uint32 iCharSet, uint32 iOutPrecision, uint32 iClipPrecision, uint32 iQuality, uint32 iPitchAndFamily, str16 pszFaceName)'
+      ),
+      SetTextColor: gdi32.func('uint32 __stdcall SetTextColor(uintptr hdc, uint32 color)'),
+      SetBkMode: gdi32.func('int __stdcall SetBkMode(uintptr hdc, int mode)'),
       SelectObject: gdi32.func('uintptr __stdcall SelectObject(uintptr hdc, uintptr h)'),
       DeleteObject: gdi32.func('bool __stdcall DeleteObject(uintptr ho)'),
       BitBlt: gdi32.func(
@@ -248,6 +387,11 @@ export function ensureWin32Bindings() {
       ),
       GetDIBits: gdi32.func(
         'int __stdcall GetDIBits(uintptr hdc, uintptr hbm, uint32 start, uint32 cLines, _Out_ uint8 *lpvBits, _Inout_ BITMAPINFOHEADER *lpbmi, uint32 usage)'
+      ),
+    },
+    shell32: {
+      Shell_NotifyIconW: shell32.func(
+        'bool __stdcall Shell_NotifyIconW(uint32 dwMessage, NOTIFYICONDATAW *lpData)'
       ),
     },
   };
@@ -264,6 +408,117 @@ function decodeUtf16(u16Array, maxLen) {
   const limit = maxLen ?? u16Array.length;
   while (len < limit && u16Array[len] !== 0) len++;
   return Buffer.from(u16Array.buffer, u16Array.byteOffset, len * 2).toString('utf16le');
+}
+
+/**
+ * 将 JS 字符串编码为定长零终止 UTF-16LE 数组（不拆断代理对）。
+ */
+function encodeUtf16Fixed(str, capacity) {
+  const buf = new Uint16Array(capacity);
+  const text = typeof str === 'string' ? str : '';
+  const maxUnits = Math.max(0, capacity - 1);
+  let len = Math.min(text.length, maxUnits);
+  // 若截断位置落在高代理项上，退回一位避免孤立代理项
+  if (len > 0 && len < text.length) {
+    const code = text.charCodeAt(len - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      len -= 1;
+    }
+  }
+  for (let i = 0; i < len; i++) {
+    buf[i] = text.charCodeAt(i);
+  }
+  return buf;
+}
+
+/**
+ * 将 [r, g, b] 转为 Win32 GDI COLORREF (0x00BBGGRR)。
+ */
+function rgbToColorRef(rgb) {
+  const [r = 0, g = 0, b = 0] = Array.isArray(rgb) ? rgb : [0, 0, 0];
+  return ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff);
+}
+
+/**
+ * 构造 NOTIFYICONDATAW 结构体对象。
+ */
+function buildNotifyIconData(api, { hwnd, id, flags, hIcon = 0, tooltip = '' }) {
+  return {
+    cbSize: api.koffi.sizeof(api.types.NOTIFYICONDATAW),
+    hWnd: hwnd,
+    uID: id,
+    uFlags: flags,
+    uCallbackMessage: 0,
+    hIcon,
+    szTip: encodeUtf16Fixed(tooltip, 128),
+    dwState: 0,
+    dwStateMask: 0,
+    szInfo: new Uint16Array(256),
+    uTimeoutOrVersion: 0,
+    szInfoTitle: new Uint16Array(64),
+    dwInfoFlags: 0,
+    guidItem: { Data1: 0, Data2: 0, Data3: 0, Data4: new Uint8Array(8) },
+    hBalloonIcon: 0,
+  };
+}
+
+/**
+ * 动态绘制 16x16 纯色圆点托盘图标（无需外置 .ico 文件），失败时回退系统默认图标。
+ */
+function createTrayColorIcon(api, colorRgb) {
+  const [r = 37, g = 99, b = 235] = Array.isArray(colorRgb) ? colorRgb : [37, 99, 235];
+  const size = 16;
+  const colorBuf = Buffer.alloc(size * size * 4);
+  const maskBuf = Buffer.alloc(size * 2); // 16px 宽 1bpp 每行 2 字节（WORD 对齐）
+
+  const borderR = Math.max(0, Math.round(r * 0.55));
+  const borderG = Math.max(0, Math.round(g * 0.55));
+  const borderB = Math.max(0, Math.round(b * 0.55));
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dist = Math.hypot(x - 7.5, y - 7.5);
+      const off = (y * size + x) * 4;
+      if (dist <= 6.5) {
+        const isEdge = dist > 5.3;
+        colorBuf[off] = isEdge ? borderB : b;
+        colorBuf[off + 1] = isEdge ? borderG : g;
+        colorBuf[off + 2] = isEdge ? borderR : r;
+        colorBuf[off + 3] = 255;
+      } else {
+        // 透明区域：AND 掩码置 1
+        maskBuf[y * 2 + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+
+  let hbmColor = 0;
+  let hbmMask = 0;
+  try {
+    hbmColor = api.gdi32.CreateBitmap(size, size, 1, 32, colorBuf);
+    hbmMask = api.gdi32.CreateBitmap(size, size, 1, 1, maskBuf);
+    if (hbmColor && hbmMask) {
+      const hIcon = Number(
+        api.user32.CreateIconIndirect({
+          fIcon: 1,
+          xHotspot: 0,
+          yHotspot: 0,
+          hbmMask,
+          hbmColor,
+        })
+      );
+      if (hIcon) {
+        return { hIcon, owned: true };
+      }
+    }
+  } finally {
+    if (hbmColor) api.gdi32.DeleteObject(hbmColor);
+    if (hbmMask) api.gdi32.DeleteObject(hbmMask);
+  }
+
+  // 回退系统内置图标（无需 DestroyIcon）
+  const fallback = Number(api.user32.LoadIconW(0, IDI_APPLICATION));
+  return { hIcon: fallback, owned: false };
 }
 
 /**
@@ -534,6 +789,392 @@ export function createNative() {
         if (memDC) api.gdi32.DeleteDC(memDC);
         api.user32.ReleaseDC(0, screenDC);
       }
+    },
+
+    /**
+     * 获取主显示器分辨率与工作区（自动避开任务栏）。
+     */
+    getPrimaryScreenInfo() {
+      const api = getApi();
+      const width = api.user32.GetSystemMetrics(SM_CXSCREEN);
+      const height = api.user32.GetSystemMetrics(SM_CYSCREEN);
+      const wa = { left: 0, top: 0, right: width, bottom: Math.max(0, height - 48) };
+      api.user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, wa, 0);
+      return {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        workArea: {
+          x: wa.left,
+          y: wa.top,
+          width: Math.max(0, wa.right - wa.left),
+          height: Math.max(0, wa.bottom - wa.top),
+        },
+      };
+    },
+
+    /**
+     * 创建隐藏消息窗口并注册 Windows 系统托盘图标（Shell_NotifyIconW）。
+     */
+    createTrayIcon({ id = 1, tooltip = '', colorRgb = [34, 197, 94] } = {}) {
+      const api = getApi();
+      const hInstance = Number(api.kernel32.GetModuleHandleW(null));
+      const hwnd = Number(
+        api.user32.CreateWindowExW(
+          0,
+          'STATIC',
+          '',
+          WS_POPUP,
+          0,
+          0,
+          0,
+          0,
+          HWND_MESSAGE,
+          0,
+          hInstance,
+          0
+        )
+      );
+      if (!hwnd) {
+        throw new Error('创建托盘隐藏窗口失败');
+      }
+      const icon = createTrayColorIcon(api, colorRgb);
+      const nid = buildNotifyIconData(api, {
+        hwnd,
+        id,
+        flags: NIF_ICON | NIF_TIP,
+        hIcon: icon.hIcon,
+        tooltip,
+      });
+      const ok = api.shell32.Shell_NotifyIconW(NIM_ADD, nid);
+      if (!ok) {
+        if (icon.owned && icon.hIcon) api.user32.DestroyIcon(icon.hIcon);
+        api.user32.DestroyWindow(hwnd);
+        throw new Error('Shell_NotifyIconW(NIM_ADD) 调用失败');
+      }
+      return { hwnd, id, hIcon: icon.hIcon, ownedIcon: icon.owned };
+    },
+
+    /**
+     * 更新系统托盘图标颜色与 tooltip 文本。
+     */
+    updateTrayIcon(handle, { tooltip = '', colorRgb = [34, 197, 94] } = {}) {
+      if (!handle || !handle.hwnd) return false;
+      const api = getApi();
+      const nextIcon = createTrayColorIcon(api, colorRgb);
+      const nid = buildNotifyIconData(api, {
+        hwnd: handle.hwnd,
+        id: handle.id,
+        flags: NIF_ICON | NIF_TIP,
+        hIcon: nextIcon.hIcon,
+        tooltip,
+      });
+      const ok = api.shell32.Shell_NotifyIconW(NIM_MODIFY, nid);
+      if (!ok) {
+        if (nextIcon.owned && nextIcon.hIcon) api.user32.DestroyIcon(nextIcon.hIcon);
+        throw new Error('Shell_NotifyIconW(NIM_MODIFY) 调用失败');
+      }
+      if (handle.ownedIcon && handle.hIcon) {
+        api.user32.DestroyIcon(handle.hIcon);
+      }
+      handle.hIcon = nextIcon.hIcon;
+      handle.ownedIcon = nextIcon.owned;
+      return true;
+    },
+
+    /**
+     * 移除系统托盘图标并销毁关联图标与隐藏窗口。
+     */
+    removeTrayIcon(handle) {
+      if (!handle || !handle.hwnd) return false;
+      const api = getApi();
+      try {
+        const nid = buildNotifyIconData(api, {
+          hwnd: handle.hwnd,
+          id: handle.id,
+          flags: 0,
+        });
+        api.shell32.Shell_NotifyIconW(NIM_DELETE, nid);
+      } finally {
+        if (handle.ownedIcon && handle.hIcon) {
+          api.user32.DestroyIcon(handle.hIcon);
+          handle.hIcon = 0;
+          handle.ownedIcon = false;
+        }
+        api.user32.DestroyWindow(handle.hwnd);
+        handle.hwnd = 0;
+      }
+      return true;
+    },
+
+    /**
+     * 创建分层 click-through 置顶无标题 overlay 窗口（不抢焦点、不进任务栏）。
+     */
+    createOverlayWindow({ exStyle }) {
+      const api = getApi();
+      const hInstance = Number(api.kernel32.GetModuleHandleW(null));
+      const hwnd = Number(
+        api.user32.CreateWindowExW(
+          exStyle >>> 0,
+          'STATIC',
+          '',
+          WS_POPUP,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          hInstance,
+          0
+        )
+      );
+      if (!hwnd) {
+        throw new Error('CreateWindowExW 创建 overlay 窗口失败');
+      }
+      return hwnd;
+    },
+
+    /**
+     * 使用 UpdateLayeredWindow 绘制纯色矩形 overlay（用于屏幕四边提示框）。
+     */
+    renderSolidOverlay(hwnd, { x, y, width, height, colorRgb, alpha = 230 }) {
+      const api = getApi();
+      const w = Math.floor(width);
+      const h = Math.floor(height);
+      const px = Math.floor(x);
+      const py = Math.floor(y);
+      if (!hwnd || w <= 0 || h <= 0) {
+        if (hwnd) api.user32.ShowWindow(hwnd, SW_HIDE);
+        return false;
+      }
+
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      let hBrush = 0;
+      try {
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+        hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
+        if (!hBitmap) throw new Error('CreateCompatibleBitmap 失败');
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+        hBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(colorRgb));
+        if (!hBrush) throw new Error('CreateSolidBrush 失败');
+        api.user32.FillRect(memDC, { left: 0, top: 0, right: w, bottom: h }, hBrush);
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: Math.max(0, Math.min(255, Math.round(alpha))),
+          AlphaFormat: 0,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: px, y: py },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制边框失败');
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        return true;
+      } finally {
+        if (hBrush) api.gdi32.DeleteObject(hBrush);
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    /**
+     * 使用 UpdateLayeredWindow + GDI 绘制右下角状态小浮窗（避开任务栏、不抢焦点）。
+     */
+    renderBannerOverlay(
+      hwnd,
+      {
+        text = '',
+        workArea,
+        borderColorRgb = [37, 99, 235],
+        bgColorRgb = [24, 24, 28],
+        textColorRgb = [255, 255, 255],
+        alpha = 235,
+        margin = 16,
+      } = {}
+    ) {
+      const api = getApi();
+      if (!hwnd || !text) {
+        if (hwnd) api.user32.ShowWindow(hwnd, SW_HIDE);
+        return false;
+      }
+
+      const wa = workArea ?? { x: 0, y: 0, width: 1280, height: 720 };
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let hFont = 0;
+      let oldFont = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      let bgBrush = 0;
+      let accentBrush = 0;
+      try {
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+
+        hFont = api.gdi32.CreateFontW(
+          -16,
+          0,
+          0,
+          0,
+          FW_SEMIBOLD,
+          0,
+          0,
+          0,
+          DEFAULT_CHARSET,
+          OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS,
+          CLEARTYPE_QUALITY,
+          DEFAULT_PITCH | FF_SWISS,
+          'Microsoft YaHei UI'
+        );
+        if (hFont) {
+          oldFont = api.gdi32.SelectObject(memDC, hFont);
+        }
+
+        // 测量单行文字实际宽高
+        const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
+        api.user32.DrawTextW(
+          memDC,
+          text,
+          -1,
+          measureRect,
+          DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
+        );
+        const accentBarW = 5;
+        const padX = 14;
+        const padY = 10;
+        const textW = Math.max(120, measureRect.right - measureRect.left);
+        const textH = Math.max(18, measureRect.bottom - measureRect.top);
+        const maxW = Math.max(240, Math.min(680, Math.max(240, wa.width - margin * 2)));
+        const w = Math.min(maxW, accentBarW + padX * 2 + textW);
+        const h = Math.max(36, textH + padY * 2);
+
+        const posX = Math.max(wa.x, wa.x + wa.width - w - margin);
+        const posY = Math.max(wa.y, wa.y + wa.height - h - margin);
+
+        hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
+        if (!hBitmap) throw new Error('CreateCompatibleBitmap 失败');
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+
+        bgBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(bgColorRgb));
+        accentBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(borderColorRgb));
+        if (!bgBrush || !accentBrush) throw new Error('CreateSolidBrush 失败');
+
+        // 深色背景 + 左侧状态色条 + 细外框
+        api.user32.FillRect(memDC, { left: 0, top: 0, right: w, bottom: h }, bgBrush);
+        api.user32.FillRect(memDC, { left: 0, top: 0, right: accentBarW, bottom: h }, accentBrush);
+        api.user32.FrameRect(memDC, { left: 0, top: 0, right: w, bottom: h }, accentBrush);
+
+        // 绘制文字（使用 AlphaFormat=0 统一窗口透明度，避免 GDI 覆盖 alpha 字节）
+        api.gdi32.SetBkMode(memDC, TRANSPARENT);
+        api.gdi32.SetTextColor(memDC, rgbToColorRef(textColorRgb));
+        api.user32.DrawTextW(
+          memDC,
+          text,
+          -1,
+          { left: accentBarW + padX, top: 0, right: w - padX, bottom: h },
+          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+        );
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: Math.max(0, Math.min(255, Math.round(alpha))),
+          AlphaFormat: 0,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: posX, y: posY },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制小浮窗失败');
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        return true;
+      } finally {
+        if (bgBrush) api.gdi32.DeleteObject(bgBrush);
+        if (accentBrush) api.gdi32.DeleteObject(accentBrush);
+        if (oldFont && memDC) api.gdi32.SelectObject(memDC, oldFont);
+        if (hFont) api.gdi32.DeleteObject(hFont);
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    hideOverlayWindow(hwnd) {
+      if (!hwnd) return false;
+      const api = getApi();
+      return Boolean(api.user32.ShowWindow(hwnd, SW_HIDE));
+    },
+
+    destroyOverlayWindow(hwnd) {
+      if (!hwnd) return false;
+      const api = getApi();
+      return Boolean(api.user32.DestroyWindow(hwnd));
+    },
+
+    /**
+     * 非阻塞排空当前线程的 Win32 窗口消息队列，防止 overlay/托盘窗口无响应。
+     */
+    pumpMessages(maxBatch = 64) {
+      const api = getApi();
+      const msg = {
+        hwnd: 0,
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: { x: 0, y: 0 },
+      };
+      let count = 0;
+      while (count < maxBatch && api.user32.PeekMessageW(msg, 0, 0, 0, PM_REMOVE)) {
+        api.user32.TranslateMessage(msg);
+        api.user32.DispatchMessageW(msg);
+        count += 1;
+      }
+      return count;
     },
   };
 }
