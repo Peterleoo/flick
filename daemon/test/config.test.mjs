@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   assertAllowedBindAddress,
+  DEFAULT_APPROVAL_TTL_MS,
   DEFAULT_INDICATOR_IDLE_TIMEOUT_MS,
   detectTailscaleAddress,
   isAllowedBindAddress,
@@ -105,6 +106,42 @@ test('loadConfig 支持 DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS 与 --indicator-i
           argv: [],
         }),
       /非法 indicatorIdleTimeoutMs 配置/,
+      `应拒绝非法值 ${JSON.stringify(bad)}`
+    );
+  }
+});
+
+test('loadConfig 支持 DESKTOP_HAND_APPROVAL_TTL_MS 与 --approval-ttl-ms 并校验非法值', () => {
+  const baseEnv = { DESKTOP_HAND_BIND: '127.0.0.1' };
+
+  // 默认 120000ms
+  const defCfg = loadConfig({ env: baseEnv, argv: [] });
+  assert.equal(defCfg.approvalTtlMs, DEFAULT_APPROVAL_TTL_MS);
+  assert.equal(defCfg.approvalTtlMs, 120_000);
+
+  // 环境变量生效
+  const envCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_APPROVAL_TTL_MS: '60000' },
+    argv: [],
+  });
+  assert.equal(envCfg.approvalTtlMs, 60_000);
+
+  // CLI 参数优先于环境变量
+  const cliCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_APPROVAL_TTL_MS: '60000' },
+    argv: ['--approval-ttl-ms', '45000.8'],
+  });
+  assert.equal(cliCfg.approvalTtlMs, 45_000);
+
+  // 拒绝 0、负数、非数字、空串与空白串
+  for (const bad of ['0', '-10', 'abc', 'Infinity', '', '   ']) {
+    assert.throws(
+      () =>
+        loadConfig({
+          env: { ...baseEnv, DESKTOP_HAND_APPROVAL_TTL_MS: bad },
+          argv: [],
+        }),
+      /非法 approvalTtlMs 配置/,
       `应拒绝非法值 ${JSON.stringify(bad)}`
     );
   }

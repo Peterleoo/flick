@@ -244,11 +244,14 @@ class DesktopHandClient:
             except OSError:
                 pass
             detail, err_payload = _extract_error_detail(raw_err, str(exc.reason or exc.code))
-            # 409 contextMismatch 为防错执行闸正常拦截结果，与 202 同类原样返回 dict，不抛错
+            # 409 contextMismatch / approvalInvalid 为安全闸正常拦截结果，与 202 同类原样返回 dict，不抛错
             if (
                 exc.code == 409
                 and isinstance(err_payload, dict)
-                and err_payload.get("contextMismatch") is True
+                and (
+                    err_payload.get("contextMismatch") is True
+                    or err_payload.get("approvalInvalid") is True
+                )
             ):
                 return err_payload
             raise DesktopHandError(
@@ -312,7 +315,7 @@ class DesktopHandClient:
         return self._request("POST", "/v1/act", body)
 
     def approve(self, batch_id, ok=True):
-        """批准或拒绝高风险挂起批次。"""
+        """批准或拒绝高风险挂起批次；遇到 409 approvalInvalid（审批过期/切窗/切焦点作废）时原样返回 dict 不抛错。"""
         return self._request(
             "POST",
             "/v1/approve",

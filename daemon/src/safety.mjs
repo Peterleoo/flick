@@ -14,6 +14,10 @@ export const RISK_LEVELS = Object.freeze({
 // 虚拟键码：Esc
 export const VK_ESCAPE = 0x1b;
 
+// 审批绑定默认有效期（120 秒）与焦点控件矩形容差（4px）
+export const DEFAULT_APPROVAL_TTL_MS = 120_000;
+export const APPROVAL_RECT_TOLERANCE_PX = 4;
+
 // 高风险控件名称关键词（中英文，大小写不敏感，宁严勿松）
 export const HIGH_RISK_KEYWORD_RE =
   /(发送|删除|付款|支付|提交|确认支付|send|delete|pay|submit|remove)/i;
@@ -273,24 +277,188 @@ function stripSecretsForLog(value) {
 }
 
 /**
- * 安全闸状态机：挂起审批、Esc 急停、忙碌让行（含合成宽限）、JSONL 动作日志。
+ * 确定性规范化 JSON 序列化（对象键按字典序递归排序），用于生成稳定哈希。
+ */
+export function canonicalizeJson(value) {
+  if (value !== null && typeof value === 'object' && typeof value.toJSON === 'function') {
+    return canonicalizeJson(value.toJSON());
+  }
+  if (value === null || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return 'null';
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (typeof value === 'string') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) =>
+      item === undefined || typeof item === 'function' || typeof item === 'symbol'
+        ? 'null'
+        : canonicalizeJson(item)
+    );
+    return `[${items.join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const k of keys) {
+      const v = value[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      parts.push(`${JSON.stringify(k)}:${canonicalizeJson(v)}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return 'null';
+}
+
+/**
+ * 计算规范化 JSON 的 SHA-256 十六进制哈希。
+ */
+export function sha256CanonicalJson(value) {
+  return crypto.createHash('sha256').update(canonicalizeJson(value), 'utf8').digest('hex');
+}
+
+/**
+ * 计算动作摘要数组的规范化 SHA-256 哈希。
+ */
+export function computeActionsHash(steps) {
+  return sha256CanonicalJson(Array.isArray(steps) ? steps : []);
+}
+
+/**
+ * 规范化前台窗口绑定信息（hwnd/pid/title/processName）。
+ */
+export function normalizeBindingWindow(win) {
+  if (!win || typeof win !== 'object') return null;
+  const hwnd = Number(win.hwnd);
+  const pid = Number(win.pid);
+  if (!Number.isFinite(hwnd) || !Number.isFinite(pid)) return null;
+  return {
+    hwnd,
+    pid,
+    title: String(win.title ?? ''),
+    processName: String(win.processName ?? win.process ?? ''),
+  };
+}
+
+/**
+ * 规范化焦点控件绑定信息（name/role/rect，密码/敏感控件名称自动脱敏为空串）。
+ */
+export function normalizeFocusedControl(ctrl) {
+  if (!ctrl || typeof ctrl !== 'object') return null;
+  const s = sanitizeControl(ctrl);
+  return {
+    name: s.name,
+    role: s.role,
+    rect: {
+      x: s.rect.x,
+      y: s.rect.y,
+      width: s.rect.width,
+      height: s.rect.height,
+    },
+  };
+}
+
+/**
+ * 计算前台控件快照哈希（name + role + rect 脱敏并稳定排序后的规范化 JSON SHA-256）。
+ */
+export function computeControlsSnapshotHash(controls) {
+  const list = (Array.isArray(controls) ? controls : []).map((ctrl) => {
+    const s = sanitizeControl(ctrl);
+    return {
+      name: s.name,
+      role: s.role,
+      rect: {
+        x: s.rect.x,
+        y: s.rect.y,
+        width: s.rect.width,
+        height: s.rect.height,
+      },
+    };
+  });
+
+  list.sort((a, b) => {
+    if (a.rect.y !== b.rect.y) return a.rect.y - b.rect.y;
+    if (a.rect.x !== b.rect.x) return a.rect.x - b.rect.x;
+    if (a.rect.height !== b.rect.height) return a.rect.height - b.rect.height;
+    if (a.rect.width !== b.rect.width) return a.rect.width - b.rect.width;
+    if (a.role !== b.role) return a.role.localeCompare(b.role);
+    return a.name.localeCompare(b.name);
+  });
+
+  return sha256CanonicalJson(list);
+}
+
+/**
+ * 核对两个矩形是否在像素容差范围内（默认 4px）。
+ */
+function isRectWithinTolerance(a, b, tolerance = APPROVAL_RECT_TOLERANCE_PX) {
+  if (!a || !b) return false;
+  return (
+    Math.abs(a.x - b.x) <= tolerance &&
+    Math.abs(a.y - b.y) <= tolerance &&
+    Math.abs(a.width - b.width) <= tolerance &&
+    Math.abs(a.height - b.height) <= tolerance
+  );
+}
+
+/**
+ * 采集当前前台窗口与控件上下文（不覆盖 lastObservation，不写冗余 observe 日志）。
+ */
+export function captureForegroundContext({ observer = null, native = null } = {}) {
+  if (observer && typeof observer.observe === 'function') {
+    try {
+      const obs = observer.observe({ window: 'foreground', recordLast: false, log: false });
+      const controls = Array.isArray(obs?.controls) ? obs.controls : [];
+      return {
+        window: normalizeBindingWindow(obs?.window),
+        controls,
+        focusedControl: normalizeFocusedControl(controls.find((c) => Boolean(c?.focused)) ?? null),
+      };
+    } catch {
+      // 观察失败时回退到 native.getForegroundWindow
+    }
+  }
+  const fg =
+    native && typeof native.getForegroundWindow === 'function'
+      ? native.getForegroundWindow()
+      : null;
+  return {
+    window: normalizeBindingWindow(fg),
+    controls: [],
+    focusedControl: null,
+  };
+}
+
+/**
+ * 安全闸状态机：挂起审批、审批绑定、Esc 急停、忙碌让行（含合成宽限）、JSONL 动作日志。
  */
 export class SafetyManager {
   constructor({
     native = null,
+    observer = null,
     logFile = null,
     logSink = null,
     indicator = null,
     syntheticGraceMs = 400,
     userIdleThresholdMs = 1500,
+    approvalTtlMs = DEFAULT_APPROVAL_TTL_MS,
     nowFn = () => Date.now(),
   } = {}) {
     this.native = native;
+    this.observer = observer;
     this.logFile = logFile;
     this.logSink = logSink;
     this.indicator = indicator;
     this.syntheticGraceMs = syntheticGraceMs;
     this.userIdleThresholdMs = userIdleThresholdMs;
+    this.approvalTtlMs =
+      Number.isFinite(approvalTtlMs) && approvalTtlMs >= 0
+        ? Math.floor(approvalTtlMs)
+        : DEFAULT_APPROVAL_TTL_MS;
     this.nowFn = nowFn;
 
     this.stopped = false;
@@ -301,6 +469,10 @@ export class SafetyManager {
     // 合成输入宽限追踪（采用 uint32 tick 避免系统校时干扰）
     this.lastSyntheticStartTick = null;
     this.lastSyntheticEndTick = null;
+  }
+
+  setObserver(observer) {
+    this.observer = observer;
   }
 
   isStopped() {
@@ -473,10 +645,56 @@ export class SafetyManager {
   }
 
   /**
-   * 创建高风险挂起审批单。
+   * 创建高风险挂起审批单，并记录审批绑定快照（动作哈希/前台窗口/焦点控件/控件快照哈希/过期时间）。
    */
-  createPendingApproval({ kind, goal = '', payload, steps, highRiskSteps }) {
+  createPendingApproval({
+    kind,
+    goal = '',
+    payload,
+    steps,
+    highRiskSteps,
+    binding = null,
+    observer = null,
+    ttlMs = this.approvalTtlMs,
+  }) {
     const batchId = `apr_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAtMs = this.nowFn();
+    const effectiveTtlMs =
+      Number.isFinite(ttlMs) && ttlMs >= 0 ? Math.floor(ttlMs) : this.approvalTtlMs;
+    const expiresAtMs = createdAtMs + effectiveTtlMs;
+    const createdAt = new Date(createdAtMs).toISOString();
+    const expiresAt = new Date(expiresAtMs).toISOString();
+
+    const ctx =
+      binding ??
+      captureForegroundContext({
+        observer: observer ?? this.observer,
+        native: this.native,
+      });
+    const windowSnap = normalizeBindingWindow(ctx?.window);
+    const controls = Array.isArray(ctx?.controls) ? ctx.controls : [];
+    const focusedControl =
+      ctx && Object.prototype.hasOwnProperty.call(ctx, 'focusedControl')
+        ? normalizeFocusedControl(ctx.focusedControl)
+        : normalizeFocusedControl(controls.find((c) => Boolean(c?.focused)) ?? null);
+    const actionsHash =
+      typeof ctx?.actionsHash === 'string' && ctx.actionsHash
+        ? ctx.actionsHash
+        : computeActionsHash(steps);
+    const controlsHash =
+      typeof ctx?.controlsHash === 'string' && ctx.controlsHash
+        ? ctx.controlsHash
+        : computeControlsSnapshotHash(controls);
+
+    const bindingSnapshot = {
+      actionsHash,
+      window: windowSnap,
+      focusedControl,
+      controlsHash,
+      createdAt,
+      expiresAt,
+    };
+
     const record = {
       batchId,
       kind,
@@ -484,7 +702,11 @@ export class SafetyManager {
       payload,
       steps,
       highRiskSteps,
-      createdAt: new Date(this.nowFn()).toISOString(),
+      createdAt,
+      expiresAt,
+      createdAtMs,
+      expiresAtMs,
+      binding: bindingSnapshot,
     };
     this.pendingApprovals.set(batchId, record);
     this.logAction({
@@ -495,6 +717,7 @@ export class SafetyManager {
       batchId,
       steps,
       highRiskSteps,
+      binding: bindingSnapshot,
     });
     this.indicator?.setState('approval', goal);
     return {
@@ -502,6 +725,107 @@ export class SafetyManager {
       goal,
       steps,
       highRiskSteps,
+      createdAt,
+      expiresAt,
+      binding: bindingSnapshot,
+    };
+  }
+
+  /**
+   * 校验待审批记录绑定：未过期、前台窗口 hwnd/pid 一致、焦点控件一致（name+role 相同，rect 容差 4px）。
+   */
+  validatePendingApproval(
+    record,
+    { observer = null, currentContext = null, rectTolerancePx = APPROVAL_RECT_TOLERANCE_PX } = {}
+  ) {
+    if (!record || typeof record !== 'object') {
+      return {
+        valid: false,
+        reason: 'expired',
+        error: '审批记录不存在或已失效',
+      };
+    }
+
+    const nowMs = this.nowFn();
+    const expiresAtMs =
+      typeof record.expiresAtMs === 'number'
+        ? record.expiresAtMs
+        : Date.parse(record.expiresAt ?? record.binding?.expiresAt ?? '');
+    if (Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs) {
+      return {
+        valid: false,
+        reason: 'expired',
+        error: `审批已过期（过期时间 ${record.expiresAt ?? record.binding?.expiresAt ?? ''}），请重新观察并提交审批`,
+        actual: { now: new Date(nowMs).toISOString() },
+      };
+    }
+
+    const current =
+      currentContext ??
+      captureForegroundContext({
+        observer: observer ?? this.observer,
+        native: this.native,
+      });
+
+    const boundWin = normalizeBindingWindow(record.binding?.window);
+    const curWin = normalizeBindingWindow(current?.window);
+
+    if (boundWin || curWin) {
+      if (!boundWin || !curWin || curWin.hwnd !== boundWin.hwnd || curWin.pid !== boundWin.pid) {
+        const boundDesc = boundWin
+          ? `${boundWin.hwnd}:${boundWin.pid} (${boundWin.processName || boundWin.title || 'unknown'})`
+          : 'none';
+        const curDesc = curWin
+          ? `${curWin.hwnd}:${curWin.pid} (${curWin.processName || curWin.title || 'unknown'})`
+          : 'none';
+        return {
+          valid: false,
+          reason: 'window_changed',
+          error: `前台窗口已变化（绑定 ${boundDesc}，当前 ${curDesc}），审批已作废，请重新提交审批`,
+          actual: { window: curWin },
+        };
+      }
+    }
+
+    const boundFocus = normalizeFocusedControl(record.binding?.focusedControl);
+    const curControls = Array.isArray(current?.controls) ? current.controls : [];
+    const curFocus =
+      current && Object.prototype.hasOwnProperty.call(current, 'focusedControl')
+        ? normalizeFocusedControl(current.focusedControl)
+        : normalizeFocusedControl(curControls.find((c) => Boolean(c?.focused)) ?? null);
+
+    if (boundFocus || curFocus) {
+      const sameFocus =
+        Boolean(boundFocus) &&
+        Boolean(curFocus) &&
+        boundFocus.name === curFocus.name &&
+        boundFocus.role === curFocus.role &&
+        isRectWithinTolerance(boundFocus.rect, curFocus.rect, rectTolerancePx);
+      if (!sameFocus) {
+        const boundDesc = boundFocus
+          ? `${boundFocus.role} "${boundFocus.name}" (${boundFocus.rect.x},${boundFocus.rect.y},${boundFocus.rect.width}x${boundFocus.rect.height})`
+          : 'none';
+        const curDesc = curFocus
+          ? `${curFocus.role} "${curFocus.name}" (${curFocus.rect.x},${curFocus.rect.y},${curFocus.rect.width}x${curFocus.rect.height})`
+          : 'none';
+        return {
+          valid: false,
+          reason: 'focus_changed',
+          error: `焦点控件已变化（绑定 ${boundDesc}，当前 ${curDesc}），审批已作废，请重新提交审批`,
+          actual: {
+            window: curWin,
+            focusedControl: curFocus,
+          },
+        };
+      }
+    }
+
+    return {
+      valid: true,
+      actual: {
+        window: curWin,
+        focusedControl: curFocus,
+      },
     };
   }
 

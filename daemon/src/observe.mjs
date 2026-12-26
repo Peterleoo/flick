@@ -153,7 +153,7 @@ export function createObserver({ native, uia, capture, safety } = {}) {
     };
   }
 
-  return {
+  const observer = {
     observe(params = {}) {
       if (params !== null && typeof params !== 'object') {
         throw new ObserveError('observe 请求体必须为 JSON 对象', 400);
@@ -206,15 +206,17 @@ export function createObserver({ native, uia, capture, safety } = {}) {
       if (params.recordLast !== false) {
         lastObservation = result;
       }
-      safety?.logAction({
-        tool: 'observe',
-        risk: 'low',
-        target: `${win.hwnd}:${win.pid}`,
-        controlCount: controls.length,
-        truncated,
-        screenshot: wantScreenshot,
-        result: 'ok',
-      });
+      if (params.log !== false) {
+        safety?.logAction({
+          tool: 'observe',
+          risk: 'low',
+          target: `${win.hwnd}:${win.pid}`,
+          controlCount: controls.length,
+          truncated,
+          screenshot: wantScreenshot,
+          result: 'ok',
+        });
+      }
 
       return result;
     },
@@ -228,4 +230,7 @@ export function createObserver({ native, uia, capture, safety } = {}) {
       return lastObservation.controls.find((c) => c.id === controlId) ?? null;
     },
   };
+
+  safety?.setObserver?.(observer);
+  return observer;
 }

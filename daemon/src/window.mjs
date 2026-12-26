@@ -45,6 +45,7 @@ function defaultSpawnProcess(execPath, args) {
 export function createWindowManager({
   native,
   safety,
+  observer = null,
   spawnProcess = defaultSpawnProcess,
 } = {}) {
   return {
@@ -139,6 +140,7 @@ export function createWindowManager({
             payload: body,
             steps: [summary],
             highRiskSteps: [0],
+            observer,
           });
           return {
             statusCode: 202,

@@ -8,18 +8,21 @@ import { createActRunner } from '../src/act.mjs';
 import { createWindowManager } from '../src/window.mjs';
 import { createCapturer } from '../src/capture.mjs';
 
-async function startTestDaemon() {
+async function startTestDaemon({ approvalTtlMs } = {}) {
   const token = 'test-secret-token-0123456789abcdef';
   const logs = [];
   const closedWindows = [];
   const launched = [];
+  const sentBatches = [];
+  const indicatorStates = [];
+  let nowMs = 1_700_000_000_000;
 
   let controls = [
     { role: 'edit', name: '输入', rect: { x: 10, y: 10, width: 120, height: 24 }, enabled: true, focused: true },
     { role: 'button', name: '提交', rect: { x: 10, y: 50, width: 80, height: 30 }, enabled: true, focused: false },
   ];
 
-  const winInfo = {
+  let winInfo = {
     hwnd: 500,
     pid: 1234,
     title: '演示窗口',
@@ -28,21 +31,34 @@ async function startTestDaemon() {
     foreground: true,
   };
 
+  const indicator = {
+    state: 'idle',
+    goal: '',
+    setState(state, goal = '') {
+      this.state = state;
+      this.goal = goal;
+      indicatorStates.push({ state, goal });
+    },
+  };
+
   const native = {
     getTickCount: () => 50000,
     getLastInputTime: () => 1000,
     isKeyDown: () => false,
     getForegroundWindow: () => winInfo,
-    getFocusedWindow: () => ({ hwnd: 500, hwndActive: 500, hwndFocus: 501 }),
-    getWindowInfo: (hwnd) => (hwnd === 500 ? winInfo : null),
+    getFocusedWindow: () => ({ hwnd: winInfo.hwnd, hwndActive: winInfo.hwnd, hwndFocus: 501 }),
+    getWindowInfo: (hwnd) => (hwnd === winInfo.hwnd ? winInfo : null),
     listWindows: () => [winInfo],
-    focusWindow: (hwnd) => hwnd === 500,
+    focusWindow: (hwnd) => hwnd === winInfo.hwnd,
     closeWindow: (hwnd) => {
       closedWindows.push(hwnd);
       return true;
     },
     getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
-    sendInputs: (inputs) => inputs.length,
+    sendInputs: (inputs) => {
+      sentBatches.push(inputs);
+      return inputs.length;
+    },
     captureBitmapBGRA: ({ width, height }) => ({
       width,
       height,
@@ -51,14 +67,21 @@ async function startTestDaemon() {
   };
 
   const uia = { snapshot: () => ({ controls, truncated: false }) };
-  const safety = new SafetyManager({ native, logSink: (e) => logs.push(e) });
+  const safety = new SafetyManager({
+    native,
+    indicator,
+    logSink: (e) => logs.push(e),
+    ...(approvalTtlMs !== undefined ? { approvalTtlMs } : {}),
+    nowFn: () => nowMs,
+  });
   const capture = createCapturer({ native });
   const observer = createObserver({ native, uia, capture, safety });
   const injector = createInjector({ native, safety, sleepFn: async () => {} });
-  const actRunner = createActRunner({ observer, injector, safety, native, sleepFn: async () => {} });
+  const actRunner = createActRunner({ observer, injector, safety, native, indicator, sleepFn: async () => {} });
   const windowManager = createWindowManager({
     native,
     safety,
+    observer,
     spawnProcess: (p, args) => {
       launched.push({ path: p, args });
       return { pid: 4321 };
@@ -71,6 +94,7 @@ async function startTestDaemon() {
     observer,
     actRunner,
     windowManager,
+    indicator,
   });
 
   const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
@@ -80,11 +104,21 @@ async function startTestDaemon() {
     token,
     baseUrl,
     server,
+    safety,
+    indicator,
+    indicatorStates,
     logs,
+    sentBatches,
     closedWindows,
     launched,
     setControls: (c) => {
       controls = c;
+    },
+    setWindow: (w) => {
+      winInfo = w;
+    },
+    advanceTime: (ms) => {
+      nowMs += ms;
     },
     close: () => new Promise((r) => server.close(r)),
   };
@@ -254,6 +288,233 @@ test('HTTP 全流程：observe -> act 高风险 202 挂起 -> approve 批准执�
     const allLogs = JSON.stringify(ctx.logs);
     assert.equal(allLogs.includes(ctx.token), false);
     assert.equal(allLogs.includes('表单内容'), false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('审批绑定：过期作废、窗口变化作废、焦点变化作废、绑定相符正常批准执行、拒绝不变、低风险不受影响', async () => {
+  const ctx = await startTestDaemon({ approvalTtlMs: 5_000 });
+  const headers = {
+    Authorization: `Bearer ${ctx.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  const defaultWin = {
+    hwnd: 500,
+    pid: 1234,
+    title: '演示窗口',
+    process: 'demo.exe',
+    rect: { x: 0, y: 0, width: 400, height: 300 },
+    foreground: true,
+  };
+  const defaultControls = [
+    { role: 'edit', name: '输入', rect: { x: 10, y: 10, width: 120, height: 24 }, enabled: true, focused: true },
+    { role: 'button', name: '提交', rect: { x: 10, y: 50, width: 80, height: 30 }, enabled: true, focused: false },
+  ];
+
+  async function submitHighRiskBatch(goal) {
+    const res = await fetch(`${ctx.baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        goal,
+        actions: [
+          { type: 'type', text: '敏感输入内容' },
+          { type: 'click', target: { control: 'c2' } },
+        ],
+      }),
+    });
+    assert.equal(res.status, 202);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.ok(body.pendingApproval.batchId);
+    assert.ok(body.pendingApproval.binding);
+    assert.match(body.pendingApproval.binding.actionsHash, /^[0-9a-f]{64}$/);
+    assert.match(body.pendingApproval.binding.controlsHash, /^[0-9a-f]{64}$/);
+    assert.deepEqual(body.pendingApproval.binding.window, {
+      hwnd: 500,
+      pid: 1234,
+      title: '演示窗口',
+      processName: 'demo.exe',
+    });
+    assert.deepEqual(body.pendingApproval.binding.focusedControl, {
+      name: '输入',
+      role: 'edit',
+      rect: { x: 10, y: 10, width: 120, height: 24 },
+    });
+    assert.equal(
+      Date.parse(body.pendingApproval.expiresAt) - Date.parse(body.pendingApproval.createdAt),
+      5_000
+    );
+    return body.pendingApproval.batchId;
+  }
+
+  try {
+    // 预观察加载控件
+    await fetch(`${ctx.baseUrl}/v1/observe`, { method: 'POST', headers, body: '{}' });
+
+    // 1. 低风险动作不受审批绑定影响，直接执行返回 200
+    const lowRes = await fetch(`${ctx.baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        goal: '低风险移动滚动',
+        actions: [
+          { type: 'wait', ms: 1 },
+          { type: 'scroll', dy: -120 },
+        ],
+      }),
+    });
+    assert.equal(lowRes.status, 200);
+    assert.equal((await lowRes.json()).ok, true);
+    assert.equal(ctx.safety.pendingCount(), 0);
+
+    // 2. 过期作废：整批不执行任何一步，返回 409 expired，从 pending 移除，indicator 恢复 idle，写动作日志
+    ctx.sentBatches.length = 0;
+    const expiredBatchId = await submitHighRiskBatch('测试过期作废');
+    assert.equal(ctx.sentBatches.length, 0, '混合高风险批挂起时不先执行前半段');
+    assert.equal(ctx.indicator.state, 'approval');
+
+    ctx.advanceTime(5_000);
+    const expRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: expiredBatchId, approve: true }),
+    });
+    assert.equal(expRes.status, 409);
+    const expBody = await expRes.json();
+    assert.equal(expBody.ok, false);
+    assert.equal(expBody.approvalInvalid, true);
+    assert.equal(expBody.reason, 'expired');
+    assert.equal(typeof expBody.error, 'string');
+    assert.equal(ctx.sentBatches.length, 0);
+    assert.equal(ctx.safety.pendingCount(), 0);
+    assert.equal(ctx.indicator.state, 'idle');
+
+    // 已作废批次不可重放（返回 404）
+    const replayRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: expiredBatchId, approve: true }),
+    });
+    assert.equal(replayRes.status, 404);
+    assert.ok(
+      ctx.logs.some(
+        (e) =>
+          e.tool === 'approve' &&
+          e.batchId === expiredBatchId &&
+          e.result === 'approval_invalid' &&
+          e.reason === 'expired'
+      )
+    );
+
+    // 3. 窗口变化作废（hwnd/pid 变了）
+    ctx.setWindow(defaultWin);
+    ctx.setControls(defaultControls);
+    ctx.sentBatches.length = 0;
+    const winBatchId = await submitHighRiskBatch('测试切窗作废');
+    ctx.setWindow({ ...defaultWin, hwnd: 999, pid: 8888, title: '另一窗口', process: 'other.exe' });
+
+    const winRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: winBatchId, approve: true }),
+    });
+    assert.equal(winRes.status, 409);
+    const winBody = await winRes.json();
+    assert.equal(winBody.ok, false);
+    assert.equal(winBody.approvalInvalid, true);
+    assert.equal(winBody.reason, 'window_changed');
+    assert.equal(ctx.sentBatches.length, 0);
+    assert.equal(ctx.safety.pendingCount(), 0);
+    assert.equal(ctx.indicator.state, 'idle');
+    assert.ok(
+      ctx.logs.some(
+        (e) =>
+          e.tool === 'approve' &&
+          e.batchId === winBatchId &&
+          e.result === 'approval_invalid' &&
+          e.reason === 'window_changed'
+      )
+    );
+
+    // 4. 焦点变化作废（焦点控件切走或 rect 超过 4px 容差）
+    ctx.setWindow(defaultWin);
+    ctx.setControls(defaultControls);
+    ctx.sentBatches.length = 0;
+    const focusBatchId = await submitHighRiskBatch('测试焦点变化作废');
+    ctx.setControls([
+      { role: 'edit', name: '输入', rect: { x: 10, y: 10, width: 120, height: 24 }, enabled: true, focused: false },
+      { role: 'button', name: '提交', rect: { x: 10, y: 50, width: 80, height: 30 }, enabled: true, focused: true },
+    ]);
+
+    const focusRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: focusBatchId, approve: true }),
+    });
+    assert.equal(focusRes.status, 409);
+    const focusBody = await focusRes.json();
+    assert.equal(focusBody.ok, false);
+    assert.equal(focusBody.approvalInvalid, true);
+    assert.equal(focusBody.reason, 'focus_changed');
+    assert.equal(ctx.sentBatches.length, 0);
+    assert.equal(ctx.safety.pendingCount(), 0);
+    assert.equal(ctx.indicator.state, 'idle');
+    assert.ok(
+      ctx.logs.some(
+        (e) =>
+          e.tool === 'approve' &&
+          e.batchId === focusBatchId &&
+          e.result === 'approval_invalid' &&
+          e.reason === 'focus_changed'
+      )
+    );
+
+    // 5. 绑定相符（焦点控件在 4px 容差内微移、未过期、同窗口）正常批准执行
+    ctx.setWindow(defaultWin);
+    ctx.setControls(defaultControls);
+    ctx.sentBatches.length = 0;
+    const okBatchId = await submitHighRiskBatch('测试绑定相符执行');
+    ctx.advanceTime(4_999);
+    ctx.setControls([
+      { role: 'edit', name: '输入', rect: { x: 14, y: 7, width: 120, height: 24 }, enabled: true, focused: true },
+      { role: 'button', name: '提交', rect: { x: 10, y: 50, width: 80, height: 30 }, enabled: true, focused: false },
+    ]);
+
+    const okRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: okBatchId, approve: true }),
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = await okRes.json();
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.results.length, 2);
+    assert.ok(ctx.sentBatches.length > 0);
+
+    // 6. 拒绝审批行为不变（即使窗口已变或已过期，拒绝仍返回 200 approved:false 且零步执行）
+    ctx.setWindow(defaultWin);
+    ctx.setControls(defaultControls);
+    ctx.sentBatches.length = 0;
+    const rejBatchId = await submitHighRiskBatch('测试拒绝行为不变');
+    ctx.advanceTime(10_000);
+    ctx.setWindow({ ...defaultWin, hwnd: 777, pid: 888 });
+
+    const rejRes = await fetch(`${ctx.baseUrl}/v1/approve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ batchId: rejBatchId, approve: false }),
+    });
+    assert.equal(rejRes.status, 200);
+    assert.deepEqual(await rejRes.json(), { ok: true, batchId: rejBatchId, approved: false });
+    assert.equal(ctx.sentBatches.length, 0);
+    assert.equal(ctx.safety.pendingCount(), 0);
+    assert.equal(ctx.indicator.state, 'idle');
+
+    // 日志不含敏感输入原文
+    assert.equal(JSON.stringify(ctx.logs).includes('敏感输入内容'), false);
   } finally {
     await ctx.close();
   }

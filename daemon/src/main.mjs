@@ -34,13 +34,14 @@ async function main() {
     native,
     logFile: config.logFile,
     indicator,
+    approvalTtlMs: config.approvalTtlMs,
   });
   const uia = createUiaProvider();
   const capture = createCapturer({ native });
   const observer = createObserver({ native, uia, capture, safety });
   const injector = createInjector({ native, safety });
   const actRunner = createActRunner({ observer, injector, safety, native, indicator });
-  const windowManager = createWindowManager({ native, safety });
+  const windowManager = createWindowManager({ native, safety, observer });
 
   // 4. 启动 HTTP 服务与 Esc 急停轮询
   const server = createDaemonServer({

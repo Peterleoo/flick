@@ -146,11 +146,45 @@ class _MockDaemonServer:
                     return
 
                 if method == "POST" and self.path == "/v1/approve":
+                    batch_id = (parsed_body or {}).get("batchId")
+                    if batch_id == "batch_expired":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "approvalInvalid": True,
+                                "reason": "expired",
+                                "error": "审批已过期，请重新提交审批",
+                            },
+                        )
+                        return
+                    if batch_id == "batch_win_changed":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "approvalInvalid": True,
+                                "reason": "window_changed",
+                                "error": "前台窗口已变化，审批已作废",
+                            },
+                        )
+                        return
+                    if batch_id == "batch_focus_changed":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "approvalInvalid": True,
+                                "reason": "focus_changed",
+                                "error": "焦点控件已变化，审批已作废",
+                            },
+                        )
+                        return
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "batchId": parsed_body.get("batchId"),
+                            "batchId": batch_id,
                             "approved": parsed_body.get("approve"),
                         },
                     )
@@ -368,6 +402,25 @@ class DesktopHandClientTests(unittest.TestCase):
         with self.assertRaises(dh.DesktopHandError) as ctx:
             client.act(actions=[{"type": "stop_conflict"}])
         self.assertEqual(ctx.exception.status_code, 409)
+
+    def test_approve_409_approval_invalid_passthrough(self):
+        """验证 approve 收到 409 approvalInvalid 时原样返回 dict 不抛错（覆盖 expired/window_changed/focus_changed）。"""
+        for batch_id, reason in (
+            ("batch_expired", "expired"),
+            ("batch_win_changed", "window_changed"),
+            ("batch_focus_changed", "focus_changed"),
+        ):
+            res = dh.approve(
+                batch_id,
+                ok=True,
+                base_url=self.mock_srv.base_url,
+                token=EXPECTED_TOKEN,
+            )
+            self.assertIsInstance(res, dict)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["approvalInvalid"])
+            self.assertEqual(res["reason"], reason)
+            self.assertIn("error", res)
 
     def test_401_raises_desktop_hand_error_without_leaking_token(self):
         """验证 401 抛 DesktopHandError，携带状态码与 daemon 错误信息，且不泄露 token。"""

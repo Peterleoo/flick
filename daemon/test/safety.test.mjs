@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  APPROVAL_RECT_TOLERANCE_PX,
+  canonicalizeJson,
   classifyActionRisk,
   classifyBatchRisk,
+  computeActionsHash,
+  computeControlsSnapshotHash,
+  DEFAULT_APPROVAL_TTL_MS,
   SafetyManager,
   sanitizeControl,
   summarizeAction,
@@ -232,4 +237,156 @@ test('Esc 急停优先使用 wasKeyPressed 捕获短按，无此方法时回退 
   // 恢复后再次检查应为 false
   safety.resume();
   assert.equal(safety.checkEmergencyStop(), false);
+});
+
+test('审批绑定快照：actionsHash/controlsHash 规范化确定性、密码脱敏与默认/自定义 TTL', () => {
+  assert.equal(DEFAULT_APPROVAL_TTL_MS, 120_000);
+  assert.equal(APPROVAL_RECT_TOLERANCE_PX, 4);
+
+  // 键序不同但语义相同的对象应生成完全一致的规范化 JSON 与 actionsHash
+  assert.equal(
+    canonicalizeJson({ b: 1, a: { d: 4, c: 3 } }),
+    canonicalizeJson({ a: { c: 3, d: 4 }, b: 1 })
+  );
+  const h1 = computeActionsHash([{ type: 'click', target: { y: 20, x: 10 } }]);
+  const h2 = computeActionsHash([{ target: { x: 10, y: 20 }, type: 'click' }]);
+  assert.equal(h1, h2);
+  assert.match(h1, /^[0-9a-f]{64}$/);
+
+  // controlsHash 对输入顺序无关且密码控件名不参与哈希明文
+  const cA = { role: 'button', name: '提交', rect: { x: 10, y: 50, width: 80, height: 30 } };
+  const cPwd1 = { role: 'edit', name: 'PasswordSecret1', isPassword: true, rect: { x: 10, y: 10, width: 120, height: 24 } };
+  const cPwd2 = { role: 'edit', name: 'DifferentSecret2', isPassword: true, rect: { x: 10, y: 10, width: 120, height: 24 } };
+  assert.equal(
+    computeControlsSnapshotHash([cA, cPwd1]),
+    computeControlsSnapshotHash([cPwd2, cA])
+  );
+
+  // createPendingApproval 默认 120s TTL 与自定义 approvalTtlMs
+  let now = 1_700_000_000_000;
+  const logs = [];
+  const win = { hwnd: 1001, pid: 2002, title: '支付页', process: 'shop.exe' };
+  const controls = [
+    { role: 'edit', name: '密码框', isPassword: true, rect: { x: 10, y: 10, width: 120, height: 24 }, enabled: true, focused: true },
+    { role: 'button', name: '确认支付', rect: { x: 10, y: 50, width: 80, height: 30 }, enabled: true, focused: false },
+  ];
+  const observerStub = {
+    observe: () => ({ window: win, controls }),
+  };
+
+  const defaultSafety = new SafetyManager({ observer: observerStub, nowFn: () => now });
+  const defPending = defaultSafety.createPendingApproval({
+    kind: 'act',
+    goal: '支付',
+    payload: {},
+    steps: [{ type: 'click', target: { control: 'c2' } }],
+    highRiskSteps: [0],
+  });
+  assert.equal(Date.parse(defPending.expiresAt) - Date.parse(defPending.createdAt), 120_000);
+
+  const customSafety = new SafetyManager({
+    observer: observerStub,
+    approvalTtlMs: 30_000,
+    nowFn: () => now,
+    logSink: (e) => logs.push(e),
+  });
+  const pending = customSafety.createPendingApproval({
+    kind: 'act',
+    goal: '自定义 TTL 支付',
+    payload: {},
+    steps: [{ type: 'click', target: { control: 'c2' } }],
+    highRiskSteps: [0],
+  });
+  assert.equal(Date.parse(pending.expiresAt) - Date.parse(pending.createdAt), 30_000);
+  assert.equal(pending.binding.actionsHash, computeActionsHash([{ type: 'click', target: { control: 'c2' } }]));
+  assert.equal(pending.binding.controlsHash, computeControlsSnapshotHash(controls));
+  assert.deepEqual(pending.binding.window, {
+    hwnd: 1001,
+    pid: 2002,
+    title: '支付页',
+    processName: 'shop.exe',
+  });
+  // 焦点控件密码名已脱敏为空串，日志不泄露密码名
+  assert.deepEqual(pending.binding.focusedControl, {
+    name: '',
+    role: 'edit',
+    rect: { x: 10, y: 10, width: 120, height: 24 },
+  });
+  assert.equal(JSON.stringify(logs).includes('密码框'), false);
+});
+
+test('validatePendingApproval：过期、窗口变化、焦点变化与 4px 容差校验', () => {
+  let now = 10_000;
+  let curWin = { hwnd: 500, pid: 1234, title: '主窗口', process: 'app.exe' };
+  let curControls = [
+    { role: 'edit', name: '金额', rect: { x: 20, y: 30, width: 100, height: 24 }, enabled: true, focused: true },
+    { role: 'button', name: '付款', rect: { x: 20, y: 70, width: 80, height: 30 }, enabled: true, focused: false },
+  ];
+  const observerStub = {
+    observe: () => ({ window: curWin, controls: curControls }),
+  };
+
+  const safety = new SafetyManager({
+    observer: observerStub,
+    approvalTtlMs: 5_000,
+    nowFn: () => now,
+  });
+
+  const makeRecord = () => {
+    const p = safety.createPendingApproval({
+      kind: 'act',
+      goal: '付款',
+      payload: {},
+      steps: [{ type: 'click', target: { control: 'c2' } }],
+      highRiskSteps: [0],
+    });
+    return safety.consumePendingApproval(p.batchId);
+  };
+
+  // 1. 绑定完全一致 & 尚未过期 -> valid
+  const recOk = makeRecord();
+  now = 14_999;
+  assert.equal(safety.validatePendingApproval(recOk).valid, true);
+
+  // 2. 焦点控件 4px 容差内微移 -> valid
+  curControls = [
+    { role: 'edit', name: '金额', rect: { x: 24, y: 26, width: 104, height: 20 }, enabled: true, focused: true },
+    { role: 'button', name: '付款', rect: { x: 20, y: 70, width: 80, height: 30 }, enabled: true, focused: false },
+  ];
+  assert.equal(safety.validatePendingApproval(recOk).valid, true);
+
+  // 3. 焦点控件偏移 5px（超出 4px 容差）-> focus_changed
+  curControls = [
+    { role: 'edit', name: '金额', rect: { x: 25, y: 30, width: 100, height: 24 }, enabled: true, focused: true },
+  ];
+  const rectFail = safety.validatePendingApproval(recOk);
+  assert.equal(rectFail.valid, false);
+  assert.equal(rectFail.reason, 'focus_changed');
+
+  // 4. 焦点控件名称变化 -> focus_changed
+  curControls = [
+    { role: 'edit', name: '收款人', rect: { x: 20, y: 30, width: 100, height: 24 }, enabled: true, focused: true },
+  ];
+  assert.equal(safety.validatePendingApproval(recOk).reason, 'focus_changed');
+
+  // 5. 焦点控件丢失 -> focus_changed
+  curControls = [
+    { role: 'edit', name: '金额', rect: { x: 20, y: 30, width: 100, height: 24 }, enabled: true, focused: false },
+  ];
+  assert.equal(safety.validatePendingApproval(recOk).reason, 'focus_changed');
+
+  // 6. 窗口 pid 变化（即使 hwnd 相同）-> window_changed
+  curControls = [
+    { role: 'edit', name: '金额', rect: { x: 20, y: 30, width: 100, height: 24 }, enabled: true, focused: true },
+  ];
+  curWin = { hwnd: 500, pid: 9999, title: '主窗口', process: 'other.exe' };
+  const winFail = safety.validatePendingApproval(recOk);
+  assert.equal(winFail.valid, false);
+  assert.equal(winFail.reason, 'window_changed');
+
+  // 7. 超时过期优先返回 expired
+  now = 15_000;
+  const expFail = safety.validatePendingApproval(recOk);
+  assert.equal(expFail.valid, false);
+  assert.equal(expFail.reason, 'expired');
 });

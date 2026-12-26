@@ -441,6 +441,74 @@ describe('Flick MCP server', () => {
     }
   });
 
+  it('flick_approve 收到 409 approvalInvalid 时格式化输出作废原因（expired/window_changed/focus_changed）', async () => {
+    const token = 'secret-409-approval-invalid';
+    const cases = [
+      {
+        batchId: 'apr_exp',
+        reason: 'expired',
+        error: '审批已过期，请重新提交审批',
+        expectLabel: /审批已过期（expired）/,
+      },
+      {
+        batchId: 'apr_win',
+        reason: 'window_changed',
+        error: '前台窗口已变化，审批已作废',
+        expectLabel: /前台窗口已变化（window_changed）/,
+      },
+      {
+        batchId: 'apr_focus',
+        reason: 'focus_changed',
+        error: '焦点控件已变化，审批已作废',
+        expectLabel: /焦点控件已变化（focus_changed）/,
+      },
+    ];
+
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest(req) {
+        if (req.url === '/v1/approve') {
+          const hit = cases.find((c) => c.batchId === req.body.batchId);
+          if (hit) {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                approvalInvalid: true,
+                reason: hit.reason,
+                error: hit.error,
+              },
+            };
+          }
+        }
+        return { statusCode: 200, body: { ok: true } };
+      },
+    });
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+    });
+
+    try {
+      for (const c of cases) {
+        const res = await client.request('tools/call', {
+          name: 'flick_approve',
+          arguments: { batchId: c.batchId, approved: true },
+        });
+        assert.equal(res.result.isError, true);
+        const text = res.result.content[0].text;
+        assert.match(text, /approvalInvalid/);
+        assert.match(text, c.expectLabel);
+        assert.match(text, new RegExp(c.error));
+      }
+    } finally {
+      await client.close();
+      await stub.close();
+    }
+  });
+
   it('token 读取遵循 FLICK_TOKEN 环境变量优先于 ~/.config/flick/token 文件', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'flick-mcp-test-'));
     const tokenDir = path.join(tmpHome, '.config', 'flick');

@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_APPROVAL_TTL_MS } from './safety.mjs';
 
 export const DEFAULT_PORT = 17890;
 export const DEFAULT_INDICATOR_IDLE_TIMEOUT_MS = 30000;
+export { DEFAULT_APPROVAL_TTL_MS };
 export const DAEMON_VERSION = '0.1.0';
 
 /**
@@ -76,7 +78,7 @@ export function detectTailscaleAddress(interfaces = os.networkInterfaces()) {
 }
 
 /**
- * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms）。
+ * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms / --approval-ttl-ms）。
  */
 function parseArgs(argv = []) {
   const out = {};
@@ -92,6 +94,8 @@ function parseArgs(argv = []) {
       out.logFile = argv[++i];
     } else if (arg === '--indicator-idle-timeout-ms' && i + 1 < argv.length) {
       out.indicatorIdleTimeoutMs = argv[++i];
+    } else if (arg === '--approval-ttl-ms' && i + 1 < argv.length) {
+      out.approvalTtlMs = argv[++i];
     }
   }
   return out;
@@ -184,6 +188,22 @@ export function loadConfig({
     throw new Error(`非法 indicatorIdleTimeoutMs 配置: ${String(rawIdleTimeout)}`);
   }
 
+  const rawApprovalTtl =
+    cli.approvalTtlMs ??
+    env.DESKTOP_HAND_APPROVAL_TTL_MS ??
+    DEFAULT_APPROVAL_TTL_MS;
+  const isBlankApprovalTtl =
+    typeof rawApprovalTtl === 'string' && rawApprovalTtl.trim() === '';
+  const approvalTtlMs = Number(rawApprovalTtl);
+  if (
+    isBlankApprovalTtl ||
+    typeof rawApprovalTtl === 'boolean' ||
+    !Number.isFinite(approvalTtlMs) ||
+    approvalTtlMs <= 0
+  ) {
+    throw new Error(`非法 approvalTtlMs 配置: ${String(rawApprovalTtl)}`);
+  }
+
   return {
     version: DAEMON_VERSION,
     bind,
@@ -191,5 +211,6 @@ export function loadConfig({
     tokenFile,
     logFile,
     indicatorIdleTimeoutMs: Math.floor(indicatorIdleTimeoutMs),
+    approvalTtlMs: Math.floor(approvalTtlMs),
   };
 }

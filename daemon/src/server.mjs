@@ -136,10 +136,42 @@ export function createDaemonServer({
           return;
         }
         if (safety.checkEmergencyStop()) {
+          syncPostResolutionIndicator();
           sendJson(res, 409, {
             ok: false,
             stopped: true,
             error: 'daemon 处于急停状态，无法执行已批准批次',
+          });
+          return;
+        }
+        const validation = safety.validatePendingApproval(pending, { observer });
+        if (!validation.valid) {
+          safety.logAction({
+            tool: 'approve',
+            batchId: body.batchId,
+            goal: pending.goal,
+            kind: pending.kind,
+            result: 'approval_invalid',
+            reason: validation.reason,
+            error: validation.error,
+            binding: pending.binding,
+            actual: validation.actual,
+          });
+          syncPostResolutionIndicator();
+          if (safety?.indicator && safety.indicator !== indicator) {
+            if (safety.isStopped()) {
+              safety.indicator.setState('stopped');
+            } else if (safety.pendingCount() > 0) {
+              safety.indicator.setState('approval', safety.getLatestPendingGoal?.() ?? '');
+            } else {
+              safety.indicator.setState('idle');
+            }
+          }
+          sendJson(res, 409, {
+            ok: false,
+            approvalInvalid: true,
+            reason: validation.reason,
+            error: validation.error,
           });
           return;
         }

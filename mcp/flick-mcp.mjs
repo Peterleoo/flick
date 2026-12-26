@@ -237,7 +237,7 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_approve',
     description:
-      '审批高风险挂起批次（批准执行或拒绝丢弃）。安全语义：高风险操作必须先向用户说明待执行步骤并获得用户明确同意，才可传入 approved: true；切勿未经人工确认自动批准。',
+      '审批高风险挂起批次（批准执行或拒绝丢弃）。审批绑定创建时的动作摘要、前台窗口、焦点控件与短时有效期（默认 120 秒）；若批准时已过期、前台窗口或焦点控件已变化，daemon 将直接作废审批并返回 HTTP 409 approvalInvalid（不执行任何步骤），需重新观察并提交审批。安全语义：高风险操作必须先向用户说明待执行步骤并获得用户明确同意，才可传入 approved: true；切勿未经人工确认自动批准。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -501,6 +501,12 @@ function formatPendingApprovalResult(data) {
   return makeTextResult(lines.join('\n'), false);
 }
 
+const APPROVAL_INVALID_REASON_LABELS = Object.freeze({
+  expired: '审批已过期（expired）',
+  window_changed: '前台窗口已变化（window_changed）',
+  focus_changed: '焦点控件已变化（focus_changed）',
+});
+
 /**
  * 格式化 daemon 非 2xx HTTP 错误为 MCP isError 结果（不泄露 token）。
  */
@@ -520,6 +526,21 @@ function formatDaemonErrorResult(resp) {
     if (data && typeof data === 'object' && data.contextMismatch) {
       return makeTextResult(
         `Flick 防错执行闸拦截（HTTP 409 contextMismatch，未执行任何步骤）：${String(detail)}\n\n${JSON.stringify(data, null, 2)}`,
+        true
+      );
+    }
+    if (data && typeof data === 'object' && data.approvalInvalid) {
+      const reason = typeof data.reason === 'string' && data.reason ? data.reason : 'unknown';
+      const reasonLabel = APPROVAL_INVALID_REASON_LABELS[reason] ?? reason;
+      return makeTextResult(
+        [
+          'Flick 审批已作废（HTTP 409 approvalInvalid，未执行任何步骤）：',
+          `作废原因: ${reasonLabel}`,
+          `详情: ${String(detail)}`,
+          '建议: 请重新观察当前画面（flick_observe）并重新提交审批。',
+          '',
+          JSON.stringify(data, null, 2),
+        ].join('\n'),
         true
       );
     }

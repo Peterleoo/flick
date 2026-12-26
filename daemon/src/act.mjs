@@ -530,6 +530,7 @@ export function createActRunner({
           payload: body,
           steps: stepsSummary,
           highRiskSteps: riskEval.highRiskSteps,
+          observer,
         });
         if (indicator && indicator !== safety?.indicator) {
           indicator.setState('approval', goal);

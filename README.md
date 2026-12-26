@@ -44,13 +44,14 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 
 - **防错执行闸（`expect` 上下文断言）**：`POST /v1/act`（及 `helper/desktop_hand.py` 的 `act(..., expect=...)`、MCP `flick_act`）支持可选 `expect: { windowTitleIncludes?, processName?, controlNameIncludes? }`。执行前（高风险挂起判断之前，`dryRun` 时也会核对）自动做一次前台窗口 `observe` 校验：`windowTitleIncludes` 大小写不敏感子串匹配标题、`processName` 大小写不敏感匹配进程名（容忍 `.exe` 后缀差异）、`controlNameIncludes` 核对前台控件树存在对应名称控件。任一不符整批中止、零步执行，返回 `HTTP 409` `{ ok: false, contextMismatch: true, error, expected, actual }` 并记录脱敏日志（`result: "context_mismatch"`）；`dryRun` 时返回 `expectCheck: { ok, actual }` 并保留完整风险汇报。Python helper 遇到 `409 contextMismatch` 与 `202` 一样原样返回 dict 不抛错。不传 `expect` 时行为保持不变。派单防错规范与示例见 [docs/派单模板.md](docs/派单模板.md)。
 - **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
+- **审批绑定与短时过期**：创建待审批批次时自动记录绑定快照——`actionsHash`（动作摘要规范化 JSON 的 SHA-256）、前台窗口（`hwnd`/`pid`/`title`/`processName`）、焦点控件（`name`/`role`/`rect`，如有；密码控件名已脱敏）、`controlsHash`（前台控件 `name+role+rect` 规范化 SHA-256）、`createdAt` 与 `expiresAt`（默认 120 秒，可通过 `DESKTOP_HAND_APPROVAL_TTL_MS` 或 `--approval-ttl-ms` 配置 `approvalTtlMs`）。调用 `/v1/approve` 批准（`approve: true`）时强制核验：未过期、当前前台窗口 `hwnd/pid` 一致、焦点控件 `name+role` 相同且 `rect` 容差 ≤ 4px；任一不符立即作废该审批（从待审批队列移除、恢复被控提示）、零步执行，返回 `HTTP 409` `{ ok: false, approvalInvalid: true, reason: 'expired' | 'window_changed' | 'focus_changed', error }` 并写入动作日志。拒绝（`approve: false`）行为不变；Python helper 收到 `409 approvalInvalid` 原样返回 dict 不抛错，MCP `flick_approve` 格式化输出作废原因。
 - **Esc 急停**：后台轮询物理 Esc（查 GetAsyncKeyState 高低位，短按也抓），按下立即中止当前批、取消挂起审批；`/v1/stop` 远程停、`/v1/resume` 恢复。
 - **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
 - **焦点守卫**：type/key 前核对前台窗口与子焦点，焦点被切走就阻止输入；click/key/wait 后刷新快照，合法焦点变化不误拦。
 - **脱敏与日志**：密码控件不读 Name/Value；type 日志只记长度；token 不进日志；截图不落盘。
 - **网络边界**：只绑 Tailscale 私网地址，错 token 一律 401，非 tailnet 直连不可达。
 
-已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：审批尚未绑定画面/焦点与过期、observe 敏感窗口遮蔽、应用 allowlist、token 轮换、日志哈希链待补；高风险动作在审批绑定与权限收窄完成前不托付。
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：observe 敏感窗口遮蔽、防 prompt injection 标记、应用 allowlist、token 轮换、日志哈希链待补；高风险动作在权限收窄完成前不托付。
 
 ## 来源与许可
 
