@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   assertAllowedBindAddress,
+  DEFAULT_INDICATOR_IDLE_TIMEOUT_MS,
   detectTailscaleAddress,
   isAllowedBindAddress,
   loadConfig,
@@ -52,6 +53,7 @@ test('loadConfig 自动探测 Tailscale 地址并在缺失或非法 bind 时报�
   const cfg = loadConfig({ env: {}, argv: [], networkInterfaces: fakeIfaces });
   assert.equal(cfg.bind, '100.64.1.2');
   assert.equal(cfg.port, 17890);
+  assert.equal(cfg.indicatorIdleTimeoutMs, DEFAULT_INDICATOR_IDLE_TIMEOUT_MS);
 
   // 拒绝 0.0.0.0
   assert.throws(
@@ -64,6 +66,48 @@ test('loadConfig 自动探测 Tailscale 地址并在缺失或非法 bind 时报�
     () => loadConfig({ env: {}, argv: [], networkInterfaces: { eth0: fakeIfaces.eth0 } }),
     /未检测到 Tailscale/
   );
+});
+
+test('loadConfig 支持 DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS 与 --indicator-idle-timeout-ms 并校验非法值', () => {
+  const baseEnv = { DESKTOP_HAND_BIND: '127.0.0.1' };
+
+  // 默认值 30000ms
+  const defCfg = loadConfig({ env: baseEnv, argv: [] });
+  assert.equal(defCfg.indicatorIdleTimeoutMs, 30000);
+
+  // 环境变量生效
+  const envCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS: '45000' },
+    argv: [],
+  });
+  assert.equal(envCfg.indicatorIdleTimeoutMs, 45000);
+
+  // CLI 参数优先于环境变量，且向下取整
+  const cliCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS: '45000' },
+    argv: ['--indicator-idle-timeout-ms', '1234.9'],
+  });
+  assert.equal(cliCfg.indicatorIdleTimeoutMs, 1234);
+
+  // 允许 0（关闭 idle-keep 保持）
+  const zeroCfg = loadConfig({
+    env: baseEnv,
+    argv: ['--indicator-idle-timeout-ms', '0'],
+  });
+  assert.equal(zeroCfg.indicatorIdleTimeoutMs, 0);
+
+  // 拒绝负数、非数字、空串与空白串
+  for (const bad of ['-1', 'abc', 'Infinity', '', '   ']) {
+    assert.throws(
+      () =>
+        loadConfig({
+          env: { ...baseEnv, DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS: bad },
+          argv: [],
+        }),
+      /非法 indicatorIdleTimeoutMs 配置/,
+      `应拒绝非法值 ${JSON.stringify(bad)}`
+    );
+  }
 });
 
 test('loadOrCreateToken 首次生成并持久化，再次读取保持不变', () => {

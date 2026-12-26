@@ -94,6 +94,7 @@ const SWP_NOACTIVATE = 0x0010;
 const SWP_SHOWWINDOW = 0x0040;
 const ULW_ALPHA = 0x00000002;
 const AC_SRC_OVER = 0x00;
+const AC_SRC_ALPHA = 0x01;
 const NIM_ADD = 0x00000000;
 const NIM_MODIFY = 0x00000001;
 const NIM_DELETE = 0x00000002;
@@ -201,6 +202,11 @@ export function ensureWin32Bindings() {
     biClrImportant: 'uint32',
   });
 
+  const BITMAPINFO = koffi.struct('BITMAPINFO', {
+    bmiHeader: BITMAPINFOHEADER,
+    bmiColors: koffi.array('uint32', 1),
+  });
+
   const POINT = koffi.struct('POINT', {
     x: 'int32',
     y: 'int32',
@@ -283,6 +289,7 @@ export function ensureWin32Bindings() {
       GUITHREADINFO,
       INPUT,
       BITMAPINFOHEADER,
+      BITMAPINFO,
       EnumWindowsProc,
     },
     user32: {
@@ -319,6 +326,7 @@ export function ensureWin32Bindings() {
         'bool __stdcall PostMessageW(uintptr hWnd, uint32 Msg, uintptr wParam, intptr lParam)'
       ),
       GetSystemMetrics: user32.func('int __stdcall GetSystemMetrics(int nIndex)'),
+      GetCursorPos: user32.func('bool __stdcall GetCursorPos(_Out_ POINT *lpPoint)'),
       SendInput: user32.func('uint32 __stdcall SendInput(uint32 cInputs, INPUT *pInputs, int cbSize)'),
       GetDC: user32.func('uintptr __stdcall GetDC(uintptr hWnd)'),
       ReleaseDC: user32.func('int __stdcall ReleaseDC(uintptr hWnd, uintptr hDC)'),
@@ -373,6 +381,12 @@ export function ensureWin32Bindings() {
       ),
       CreateBitmap: gdi32.func(
         'uintptr __stdcall CreateBitmap(int nWidth, int nHeight, uint32 nPlanes, uint32 nBitCount, uint8 *lpBits)'
+      ),
+      CreateDIBSection: gdi32.func(
+        'uintptr __stdcall CreateDIBSection(uintptr hdc, BITMAPINFO *pbmi, uint32 usage, _Out_ uintptr *ppvBits, uintptr hSection, uint32 offset)'
+      ),
+      SetDIBits: gdi32.func(
+        'int __stdcall SetDIBits(uintptr hdc, uintptr hbm, uint32 start, uint32 cLines, uint8 *lpBits, BITMAPINFO *lpbmi, uint32 ColorUse)'
       ),
       CreateSolidBrush: gdi32.func('uintptr __stdcall CreateSolidBrush(uint32 color)'),
       CreateFontW: gdi32.func(
@@ -519,6 +533,48 @@ function createTrayColorIcon(api, colorRgb) {
   // 回退系统内置图标（无需 DestroyIcon）
   const fallback = Number(api.user32.LoadIconW(0, IDI_APPLICATION));
   return { hIcon: fallback, owned: false };
+}
+
+/**
+ * 纯函数：生成透明底抗锯齿彩色圆环的 32bpp 预乘 Alpha BGRA 像素缓冲区（供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
+ */
+export function buildRingPixelsBGRA({
+  size,
+  radius = 20,
+  thickness = 4,
+  colorRgb = [37, 99, 235],
+  alpha = 230,
+} = {}) {
+  const rPx = Math.max(2, Number(radius) || 20);
+  const thick = Math.max(1, Math.min(rPx, Number(thickness) || 4));
+  const dim = Math.max(4, Math.floor(size ?? (Math.ceil(rPx) + 2) * 2));
+  const [r = 37, g = 99, b = 235] = Array.isArray(colorRgb) ? colorRgb : [37, 99, 235];
+  const baseAlpha = Math.max(0, Math.min(255, Math.round(alpha)));
+
+  const buf = Buffer.alloc(dim * dim * 4);
+  const center = dim / 2;
+  const outerR = rPx;
+  const innerR = Math.max(0.5, outerR - thick);
+
+  for (let y = 0; y < dim; y++) {
+    const dy = y + 0.5 - center;
+    for (let x = 0; x < dim; x++) {
+      const dx = x + 0.5 - center;
+      const dist = Math.hypot(dx, dy);
+      const outerCov = Math.max(0, Math.min(1, outerR + 0.5 - dist));
+      const innerCov = Math.max(0, Math.min(1, dist - (innerR - 0.5)));
+      const cov = outerCov * innerCov;
+      if (cov <= 0) continue;
+      const a = Math.round(cov * baseAlpha);
+      if (a <= 0) continue;
+      const off = (y * dim + x) * 4;
+      buf[off] = Math.round(((b & 0xff) * a) / 255);
+      buf[off + 1] = Math.round(((g & 0xff) * a) / 255);
+      buf[off + 2] = Math.round(((r & 0xff) * a) / 255);
+      buf[off + 3] = a;
+    }
+  }
+  return buf;
 }
 
 /**
@@ -733,6 +789,15 @@ export function createNative() {
         width: api.user32.GetSystemMetrics(SM_CXVIRTUALSCREEN),
         height: api.user32.GetSystemMetrics(SM_CYVIRTUALSCREEN),
       };
+    },
+
+    getCursorPos() {
+      const api = getApi();
+      const pt = { x: 0, y: 0 };
+      if (!api.user32.GetCursorPos(pt)) {
+        throw new Error('GetCursorPos 调用失败');
+      }
+      return { x: pt.x, y: pt.y };
     },
 
     sendInputs(inputs) {
@@ -1001,6 +1066,134 @@ export function createNative() {
         if (memDC) api.gdi32.DeleteDC(memDC);
         api.user32.ReleaseDC(0, screenDC);
       }
+    },
+
+    /**
+     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底彩色光标圆环 overlay（不抢焦点、不改系统光标）。
+     */
+    renderRingOverlay(
+      hwnd,
+      {
+        x = 0,
+        y = 0,
+        width,
+        height,
+        radius = 20,
+        thickness = 4,
+        colorRgb = [37, 99, 235],
+        alpha = 230,
+      } = {}
+    ) {
+      const api = getApi();
+      const rawSize = Math.floor(width ?? height ?? (Math.ceil(radius) + 2) * 2);
+      const px = Math.floor(x);
+      const py = Math.floor(y);
+      if (!hwnd || rawSize <= 0) {
+        if (hwnd) api.user32.ShowWindow(hwnd, SW_HIDE);
+        return false;
+      }
+      const size = Math.max(4, rawSize);
+      const w = size;
+      const h = size;
+
+      const pixels = buildRingPixelsBGRA({
+        size,
+        radius,
+        thickness,
+        colorRgb,
+        alpha,
+      });
+
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      try {
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+
+        const bmi = {
+          bmiHeader: {
+            biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+            biWidth: w,
+            biHeight: -h, // top-down 32bpp 预乘 BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: w * h * 4,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+          },
+          bmiColors: [0],
+        };
+
+        const bitsOut = [0];
+        hBitmap = api.gdi32.CreateDIBSection(screenDC, bmi, DIB_RGB_COLORS, bitsOut, 0, 0);
+        if (!hBitmap) throw new Error('CreateDIBSection 创建圆环位图失败');
+
+        // SetDIBits 要求目标位图尚未选入任何 DC
+        const copied = api.gdi32.SetDIBits(screenDC, hBitmap, 0, h, pixels, bmi, DIB_RGB_COLORS);
+        if (copied === 0) throw new Error('SetDIBits 写入圆环像素失败');
+
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: 255,
+          AlphaFormat: AC_SRC_ALPHA,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: px, y: py },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制光标圆环失败');
+
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        return true;
+      } finally {
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    /**
+     * 轻量移动已有分层 overlay 窗口位置并保持置顶（不重绘位图、不抢焦点）。
+     */
+    moveOverlayWindow(hwnd, { x = 0, y = 0 } = {}) {
+      if (!hwnd) return false;
+      const api = getApi();
+      return Boolean(
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          Math.floor(x),
+          Math.floor(y),
+          0,
+          0,
+          SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        )
+      );
     },
 
     /**

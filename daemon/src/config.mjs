@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_PORT = 17890;
+export const DEFAULT_INDICATOR_IDLE_TIMEOUT_MS = 30000;
 export const DAEMON_VERSION = '0.1.0';
 
 /**
@@ -75,7 +76,7 @@ export function detectTailscaleAddress(interfaces = os.networkInterfaces()) {
 }
 
 /**
- * 解析命令行参数（--bind / --port / --token-file / --log-file）。
+ * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms）。
  */
 function parseArgs(argv = []) {
   const out = {};
@@ -89,6 +90,8 @@ function parseArgs(argv = []) {
       out.tokenFile = argv[++i];
     } else if (arg === '--log-file' && i + 1 < argv.length) {
       out.logFile = argv[++i];
+    } else if (arg === '--indicator-idle-timeout-ms' && i + 1 < argv.length) {
+      out.indicatorIdleTimeoutMs = argv[++i];
     }
   }
   return out;
@@ -165,11 +168,28 @@ export function loadConfig({
     cli.logFile ?? env.DESKTOP_HAND_LOG_FILE ?? path.join(daemonDir, 'actions.jsonl')
   );
 
+  const rawIdleTimeout =
+    cli.indicatorIdleTimeoutMs ??
+    env.DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS ??
+    DEFAULT_INDICATOR_IDLE_TIMEOUT_MS;
+  const isBlankIdleTimeout =
+    typeof rawIdleTimeout === 'string' && rawIdleTimeout.trim() === '';
+  const indicatorIdleTimeoutMs = Number(rawIdleTimeout);
+  if (
+    isBlankIdleTimeout ||
+    typeof rawIdleTimeout === 'boolean' ||
+    !Number.isFinite(indicatorIdleTimeoutMs) ||
+    indicatorIdleTimeoutMs < 0
+  ) {
+    throw new Error(`非法 indicatorIdleTimeoutMs 配置: ${String(rawIdleTimeout)}`);
+  }
+
   return {
     version: DAEMON_VERSION,
     bind,
     port,
     tokenFile,
     logFile,
+    indicatorIdleTimeoutMs: Math.floor(indicatorIdleTimeoutMs),
   };
 }

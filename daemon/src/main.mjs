@@ -24,7 +24,10 @@ async function main() {
   // 2. 初始化原生层、设置 DPI 感知并启动被控提示（系统托盘常驻）
   const native = createNative();
   const dpi = native.setDpiAware();
-  const indicator = createIndicator({ native });
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: config.indicatorIdleTimeoutMs,
+  });
 
   // 3. 组装各层模块
   const safety = new SafetyManager({
@@ -62,6 +65,7 @@ async function main() {
   console.log(`[desktop-hand] Token 文件: ${tokenFile} (${created ? '首次生成' : '已加载'})`);
   console.log(`[desktop-hand] 配对 Token: ${token}`);
   console.log(`[desktop-hand] 动作日志: ${config.logFile}`);
+  console.log(`[desktop-hand] 被控提示空闲保持: ${config.indicatorIdleTimeoutMs}ms`);
 
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);

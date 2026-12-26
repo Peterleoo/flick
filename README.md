@@ -9,6 +9,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
                                               ├─ UIA 控件树观察（密码控件脱敏）
                                               ├─ SendInput 注入（焦点守卫/忙碌让行）
                                               ├─ 截图（降采样 + PNG，不落盘）
+                                              ├─ 被控提示（托盘/常显四周框/光标圆环/审批浮窗）
                                               └─ 安全闸（高风险挂起审批/Esc 急停/动作日志）
 ```
 
@@ -24,7 +25,20 @@ Windows 侧：装 Node.js 22+ 与 Tailscale，解压后双击 `deploy/start.bat`
 
 agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|window-list`。
 
-测试：`cd daemon && node --test test/*.test.mjs`；`python3 -m pytest helper/`（或直接跑 helper/test_desktop_hand.py）。
+测试：`cd daemon && node --test test/*.test.mjs`；`cd mcp && node --test test/*.test.mjs`；`python3 -m unittest discover -s helper -p 'test_*.py'`。
+
+## 被控提示
+
+Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全鼠标穿透、不抢焦点、不进任务栏、不修改系统光标；Win32 绘制异常只记日志不阻塞主流程）：
+
+- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲绿 / 执行蓝 / 待审批橙 / 急停红）。
+- **屏幕四周常显彩色边框 + 光标跟随彩色圆环**：
+  - `idle`（空闲）：仅托盘绿点，隐藏边框与圆环；
+  - `acting`（执行中）：蓝框 + 光标蓝环（40ms 轮询跟随，仅位置变化时轻量 `SetWindowPos` 移动），不再显示常驻浮窗；
+  - `idle-keep`（会话空闲保持）：单批动作结束后自动保持浅蓝/灰蓝边框与光标圆环（托盘回空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时自动回 `idle` 隐藏；
+  - `approval`（高风险待审批）：橙框 + 光标橙环 + 右下角审批浮窗（避开任务栏，显示 `待审批: <goal> · 按 Esc 急停`），直至批准或拒绝；
+  - `stopped`（急停）：红框 + 光标红环（无浮窗），保持至 `/v1/resume` 恢复。
+- **配置空闲保持时长**：通过环境变量 `DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS` 或启动参数 `--indicator-idle-timeout-ms <ms>` 配置（默认 `30000`，设为 `0` 关闭 `idle-keep` 执行完立即隐藏）。
 
 ## 安全闸
 
