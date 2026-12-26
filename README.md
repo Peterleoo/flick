@@ -17,7 +17,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
+API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`、`/v1/draw/measure`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
 
 ## 安装
 
@@ -55,11 +55,20 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 
 - **支持图形（`shapes` 数组）**：
   - `text`：`{ type: "text", x, y, text, fontSize?, color? }`（默认字号 18）
-  - `rect`：`{ type: "rect", x, y, width, height, fill?, stroke?, color?, strokeWidth? }`
+  - `rect`：`{ type: "rect", x, y, width, height, fill?, stroke?, color?, strokeWidth? }`；支持 **label 自适应模式**：传入 `text`、`padding?`（默认 `8`，支持数字或 `{ x, y }` / `{ top, right, bottom, left }`）、`fontSize?`（默认 `18`）、`textColor?` 时，可省略 `width`/`height`，daemon 自动按测宽计算框体尺寸并在框内绘制文字
   - `circle` / `ellipse`：`{ type: "circle" | "ellipse", cx, cy, rx, ry, fill?, stroke?, color?, strokeWidth? }`（`circle` 亦支持传 `r`）
   - `arrow`：`{ type: "arrow", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
   - `line`：`{ type: "line", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
   - 坐标均为**屏幕绝对坐标**；`rect`/`circle`/`ellipse` 支持 `fill`（实心填充色，如 `#2563eb`、`rgba(37,99,235,0.4)`）与 `stroke`（描边色，兼容现有 `color` 作描边色），二者可单独指定（仅传 `fill` 时为无描边实心填充）或同时指定；颜色与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色描边（`#2563eb`）、线宽 `3px`。
+- **标准画框流程与坐标校准**：
+  - **先 `observe` 定位控件 `rect`（以 UIA 坐标为准）再画，不要凭截图目测估坐标**：UIA 返回的控件 `rect` 已是 Windows 物理屏幕绝对坐标，可直接传给 `flick_draw` 画框；
+  - `GET /v1/status` 与 `POST /v1/observe` 均返回 `display` 校准信息：主屏物理分辨率（`display.physical`）、虚拟屏矩形（`display.virtualScreen`）与截图降采样尺寸及缩放比（`display.screenshot.{sourceRect, width, height, scaleX, scaleY, scale}`，降采样最长边默认 `1280`）；
+  - **若必须从截图上取点/框选，必须先换算回屏幕绝对坐标再画**：因为截图可能来自非 `(0, 0)` 窗口区域且按最长边 1280 降采样，Python helper 提供 `screenshot_to_screen(x, y, observe_result)`（及逆变换 `screen_to_screenshot`）自动按 `display.screenshot` 换算；
+  - 换算公式：`screen_x = round(sourceRect.x + x / scaleX)`，`screen_y = round(sourceRect.y + y / scaleY)`。
+- **文字测宽与 label 自适应**：
+  - `POST /v1/draw/measure`：传 `{ text, fontSize? }`，走与 `renderDrawOverlay` 相同的 Windows GDI 字体与 `DrawTextW(DT_CALCRECT)` 测宽路径，返回 `{ ok: true, width, height, fontSize }`（Python helper 对应 `measure_draw(text, font_size=...)`）；
+  - `POST /v1/draw` 响应的 `texts` 数组返回本次绘制中每段文字（`text` 图形及 label 模式 `rect`）的实际像素 `width`/`height`（label `rect` 同时返回自动定框后的 `rect: { x, y, width, height }`）；
+  - 需要给目标加文字标签框时，优先直接用 `rect` label 模式（传 `text` + `padding` + `fontSize`），避免手工猜框宽导致文字溢出或留白过大。
 - **分组、自动消失与数量上限**：
   - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
   - `POST /v1/draw/clear` 支持按 `id` 清除单组，或不传 `id` 清空全部标注；
@@ -88,11 +97,20 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
     ```python
     import desktop_hand as dh
 
+    # 1. 先 observe 定位目标控件，优先直接使用 UIA 控件 rect 画框
+    obs = dh.observe(screenshot=True)
+    btn = next(c for c in obs["controls"] if c["name"] == "确定")
+    r = btn["rect"]
+
+    # 如需使用截图内坐标 (shot_x, shot_y)，必须先换算为屏幕绝对坐标
+    sx, sy = dh.screenshot_to_screen(320, 180, obs)
+
+    # 2. 画目标框 + label 自适应标签框（自动测宽定框并在框内画字）
     res = dh.draw(
         [
-            {"type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "fill": "rgba(37,99,235,0.25)", "stroke": "#2563eb"},
-            {"type": "circle", "cx": 500, "cy": 302, "rx": 24, "ry": 24, "fill": "#ef4444"},
-            {"type": "text", "x": 420, "y": 252, "text": "目标区域", "fontSize": 18},
+            {"type": "rect", "x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"], "stroke": "#2563eb", "strokeWidth": 3},
+            {"type": "rect", "x": r["x"], "y": max(0, r["y"] - 40), "text": "点击确认", "padding": 8, "fontSize": 18, "fill": "#2563eb"},
+            {"type": "circle", "cx": sx, "cy": sy, "r": 10, "fill": "#ef4444"},
         ],
         id="hint_submit",
         ttl_ms=8000,

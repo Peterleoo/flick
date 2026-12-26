@@ -949,13 +949,93 @@ function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, padding
   }
 }
 
+const DRAW_TEXT_FONT_FAMILIES = Object.freeze(['Microsoft YaHei UI', 'Segoe UI']);
+
+/**
+ * 创建标注文字统一使用的 Windows GDI 字体（测宽与渲染共用同一字体参数）。
+ */
+function createDrawTextFontGDI(api, fontPx) {
+  for (const family of DRAW_TEXT_FONT_FAMILIES) {
+    const f = Number(
+      api.gdi32.CreateFontW(
+        -fontPx,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH | FF_SWISS,
+        family
+      )
+    );
+    if (f) return f;
+  }
+  return 0;
+}
+
+/**
+ * 在已选入标注字体的 GDI DC 上用 DrawTextW(DT_CALCRECT | DT_NOPREFIX) 计算文字像素尺寸。
+ * 供 measureDrawTextGDI 与 rasterizeDrawTextMaskGDI 共用，确保测宽与渲染一致。
+ */
+function measureDrawTextWithDCGDI(
+  api,
+  textDC,
+  cleanText,
+  { maxWidth = 4096, maxHeight = 4096 } = {}
+) {
+  const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
+  api.user32.DrawTextW(textDC, cleanText, -1, measureRect, DT_CALCRECT | DT_NOPREFIX);
+  const w = Math.max(1, Math.min(Math.floor(maxWidth), measureRect.right - measureRect.left + 4));
+  const h = Math.max(1, Math.min(Math.floor(maxHeight), measureRect.bottom - measureRect.top + 4));
+  return { width: w, height: h };
+}
+
+/**
+ * Windows GDI 标注文字测宽（与 rasterizeDrawTextMaskGDI 共用同一 GDI 字体与 DrawTextW 测宽路径）。
+ */
+function measureDrawTextGDI(
+  api,
+  screenDC,
+  { text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 }
+) {
+  const cleanText = typeof text === 'string' ? text : '';
+  if (!cleanText) return { width: 0, height: 0 };
+  if (maxWidth < 4 || maxHeight < 4) return null;
+
+  const fontPx = Math.max(8, Math.min(128, Math.round(Number(fontSize) || 18)));
+  let textDC = 0;
+  let hFont = 0;
+  let oldFont = 0;
+
+  try {
+    textDC = api.gdi32.CreateCompatibleDC(screenDC);
+    if (!textDC) return null;
+
+    hFont = createDrawTextFontGDI(api, fontPx);
+    if (!hFont) return null;
+    oldFont = api.gdi32.SelectObject(textDC, hFont);
+
+    return measureDrawTextWithDCGDI(api, textDC, cleanText, { maxWidth, maxHeight });
+  } finally {
+    if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
+    if (hFont) api.gdi32.DeleteObject(hFont);
+    if (textDC) api.gdi32.DeleteDC(textDC);
+  }
+}
+
 /**
  * Windows GDI 标注文字掩码栅格化（支持中英文与任意字号，供 renderDrawOverlay 使用）。
  */
 function rasterizeDrawTextMaskGDI(
   api,
   screenDC,
-  { text, fontSize = 18, maxWidth = 1024, maxHeight = 512 }
+  { text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 }
 ) {
   const cleanText = typeof text === 'string' ? text : '';
   if (!cleanText || maxWidth < 4 || maxHeight < 4) return null;
@@ -972,38 +1052,14 @@ function rasterizeDrawTextMaskGDI(
     textDC = api.gdi32.CreateCompatibleDC(screenDC);
     if (!textDC) return null;
 
-    const families = ['Microsoft YaHei UI', 'Segoe UI'];
-    for (const family of families) {
-      const f = Number(
-        api.gdi32.CreateFontW(
-          -fontPx,
-          0,
-          0,
-          0,
-          FW_SEMIBOLD,
-          0,
-          0,
-          0,
-          DEFAULT_CHARSET,
-          OUT_DEFAULT_PRECIS,
-          CLIP_DEFAULT_PRECIS,
-          ANTIALIASED_QUALITY,
-          DEFAULT_PITCH | FF_SWISS,
-          family
-        )
-      );
-      if (f) {
-        hFont = f;
-        break;
-      }
-    }
+    hFont = createDrawTextFontGDI(api, fontPx);
     if (!hFont) return null;
     oldFont = api.gdi32.SelectObject(textDC, hFont);
 
-    const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
-    api.user32.DrawTextW(textDC, cleanText, -1, measureRect, DT_CALCRECT | DT_NOPREFIX);
-    const w = Math.max(1, Math.min(Math.floor(maxWidth), measureRect.right - measureRect.left + 4));
-    const h = Math.max(1, Math.min(Math.floor(maxHeight), measureRect.bottom - measureRect.top + 4));
+    const { width: w, height: h } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
+      maxWidth,
+      maxHeight,
+    });
 
     hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
     if (!hBitmap) return null;
@@ -2239,6 +2295,27 @@ export function createNative() {
         if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
         if (hBitmap) api.gdi32.DeleteObject(hBitmap);
         if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    /**
+     * 使用与 renderDrawOverlay 相同的 Windows GDI 字体与 DrawTextW(DT_CALCRECT) 路径测量文字实际像素宽高。
+     */
+    measureDrawText({ text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 } = {}) {
+      const cleanText = typeof text === 'string' ? text : '';
+      if (!cleanText) return { width: 0, height: 0 };
+      const api = getApi();
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      try {
+        return measureDrawTextGDI(api, screenDC, {
+          text: cleanText,
+          fontSize,
+          maxWidth,
+          maxHeight,
+        });
+      } finally {
         api.user32.ReleaseDC(0, screenDC);
       }
     },

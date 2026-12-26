@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getDisplayInfo, MAX_LONG_EDGE } from './capture.mjs';
 import { isSensitiveControl, sanitizeControl } from './safety.mjs';
 
 export const DEFAULT_MAX_NODES = 120;
@@ -320,6 +321,9 @@ export function createObserver({
       obsCounter += 1;
       const observationId = `obs_${obsCounter}_${crypto.randomBytes(4).toString('hex')}`;
 
+      const region = params.region ?? win.rect;
+      const maxLongEdge = capture?.maxLongEdge ?? MAX_LONG_EDGE;
+
       const result = {
         ok: true,
         observationId,
@@ -333,7 +337,6 @@ export function createObserver({
       };
 
       if (wantScreenshot) {
-        const region = params.region ?? win.rect;
         if (!capture || typeof capture.captureRegion !== 'function') {
           throw new ObserveError('截图服务不可用', 500);
         }
@@ -363,6 +366,12 @@ export function createObserver({
         }
       }
 
+      result.display = getDisplayInfo(native, {
+        maxLongEdge,
+        region,
+        screenshot: result.screenshot ?? null,
+      });
+
       if (params.recordLast !== false) {
         lastObservation = result;
       }
@@ -390,6 +399,12 @@ export function createObserver({
     findSavedControl(controlId) {
       if (!lastObservation || !Array.isArray(lastObservation.controls)) return null;
       return lastObservation.controls.find((c) => c.id === controlId) ?? null;
+    },
+
+    getDisplayInfo() {
+      return getDisplayInfo(native, {
+        maxLongEdge: capture?.maxLongEdge ?? MAX_LONG_EDGE,
+      });
     },
   };
 

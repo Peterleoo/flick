@@ -87,6 +87,7 @@ async function main() {
     windowManager,
     drawManager,
     indicator,
+    native,
   });
 
   const addr = await listenDaemonServer(server, {

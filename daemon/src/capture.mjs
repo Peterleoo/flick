@@ -39,6 +39,193 @@ function makePngChunk(type, data) {
 }
 
 /**
+ * 计算按最长边上限等比降采样后的目标尺寸与缩放比（与 downsampleBgra 保持完全一致）。
+ */
+export function computeDownsampledSize(width, height, maxLongEdge = MAX_LONG_EDGE) {
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return null;
+  }
+  const limit = Math.max(1, Math.floor(maxLongEdge));
+  const longEdge = Math.max(w, h);
+  let dstW = w;
+  let dstH = h;
+  if (longEdge > limit) {
+    if (w >= h) {
+      dstW = limit;
+      dstH = Math.max(1, Math.round((h * limit) / w));
+    } else {
+      dstH = limit;
+      dstW = Math.max(1, Math.round((w * limit) / h));
+    }
+  }
+  const scaleX = dstW / w;
+  const scaleY = dstH / h;
+  return {
+    width: dstW,
+    height: dstH,
+    scaleX,
+    scaleY,
+    scale: Math.min(scaleX, scaleY),
+    maxLongEdge: limit,
+  };
+}
+
+/**
+ * 采集当前显示器校准信息：物理分辨率、虚拟屏 rect、截图降采样尺寸与缩放比。
+ */
+export function getDisplayInfo(
+  native,
+  { maxLongEdge = MAX_LONG_EDGE, region = null, screenshot = null } = {}
+) {
+  let primary = null;
+  if (native && typeof native.getPrimaryScreenInfo === 'function') {
+    try {
+      const info = native.getPrimaryScreenInfo();
+      if (
+        info &&
+        Number.isFinite(info.width) &&
+        info.width > 0 &&
+        Number.isFinite(info.height) &&
+        info.height > 0
+      ) {
+        primary = {
+          x: Math.round(Number.isFinite(info.x) ? info.x : 0),
+          y: Math.round(Number.isFinite(info.y) ? info.y : 0),
+          width: Math.round(info.width),
+          height: Math.round(info.height),
+        };
+      }
+    } catch {
+      primary = null;
+    }
+  }
+
+  let virtualScreen = null;
+  if (native && typeof native.getVirtualScreenRect === 'function') {
+    try {
+      const vr = native.getVirtualScreenRect();
+      if (
+        vr &&
+        Number.isFinite(vr.width) &&
+        vr.width > 0 &&
+        Number.isFinite(vr.height) &&
+        vr.height > 0
+      ) {
+        virtualScreen = {
+          x: Math.round(Number.isFinite(vr.x) ? vr.x : 0),
+          y: Math.round(Number.isFinite(vr.y) ? vr.y : 0),
+          width: Math.round(vr.width),
+          height: Math.round(vr.height),
+        };
+      }
+    } catch {
+      virtualScreen = null;
+    }
+  }
+
+  const physical = primary
+    ? { width: primary.width, height: primary.height }
+    : virtualScreen
+      ? { width: virtualScreen.width, height: virtualScreen.height }
+      : null;
+
+  const resolvedVirtual =
+    virtualScreen ??
+    (primary
+      ? { x: primary.x, y: primary.y, width: primary.width, height: primary.height }
+      : null);
+
+  const limit = Math.max(1, Math.floor(maxLongEdge));
+  let screenshotInfo = null;
+
+  if (
+    screenshot &&
+    Number.isFinite(screenshot.width) &&
+    screenshot.width > 0 &&
+    Number.isFinite(screenshot.height) &&
+    screenshot.height > 0
+  ) {
+    const src =
+      screenshot.sourceRect ??
+      region ??
+      (physical
+        ? { x: primary?.x ?? 0, y: primary?.y ?? 0, width: physical.width, height: physical.height }
+        : null) ??
+      resolvedVirtual;
+    const srcW =
+      src && Number.isFinite(src.width) && src.width > 0
+        ? Math.round(src.width)
+        : Math.round(screenshot.width);
+    const srcH =
+      src && Number.isFinite(src.height) && src.height > 0
+        ? Math.round(src.height)
+        : Math.round(screenshot.height);
+    const srcX = src && Number.isFinite(src.x) ? Math.round(src.x) : 0;
+    const srcY = src && Number.isFinite(src.y) ? Math.round(src.y) : 0;
+    const scaleX =
+      Number.isFinite(screenshot.scaleX) && screenshot.scaleX > 0
+        ? screenshot.scaleX
+        : screenshot.width / srcW;
+    const scaleY =
+      Number.isFinite(screenshot.scaleY) && screenshot.scaleY > 0
+        ? screenshot.scaleY
+        : screenshot.height / srcH;
+    screenshotInfo = {
+      sourceRect: { x: srcX, y: srcY, width: srcW, height: srcH },
+      width: Math.round(screenshot.width),
+      height: Math.round(screenshot.height),
+      scaleX,
+      scaleY,
+      scale: Math.min(scaleX, scaleY),
+    };
+  } else {
+    const fallbackRect =
+      region &&
+      Number.isFinite(region.width) &&
+      region.width > 0 &&
+      Number.isFinite(region.height) &&
+      region.height > 0
+        ? {
+            x: Math.round(Number.isFinite(region.x) ? region.x : 0),
+            y: Math.round(Number.isFinite(region.y) ? region.y : 0),
+            width: Math.round(region.width),
+            height: Math.round(region.height),
+          }
+        : physical
+          ? {
+              x: primary?.x ?? 0,
+              y: primary?.y ?? 0,
+              width: physical.width,
+              height: physical.height,
+            }
+          : resolvedVirtual;
+
+    if (fallbackRect) {
+      const ds = computeDownsampledSize(fallbackRect.width, fallbackRect.height, limit);
+      if (ds) {
+        screenshotInfo = {
+          sourceRect: fallbackRect,
+          width: ds.width,
+          height: ds.height,
+          scaleX: ds.scaleX,
+          scaleY: ds.scaleY,
+          scale: ds.scale,
+        };
+      }
+    }
+  }
+
+  return {
+    physical,
+    virtualScreen: resolvedVirtual,
+    screenshotMaxLongEdge: limit,
+    screenshot: screenshotInfo,
+  };
+}
+
+/**
  * 将 top-down 32bpp BGRA 像素缓冲区按最长边上限等比降采样（盒式平均）。
  * 未超出上限时直接原样返回，避免无谓拷贝。
  */
@@ -265,6 +452,7 @@ export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = 
   };
 
   return {
+    maxLongEdge,
     captureRegion(region, options = {}) {
       if (!region || typeof region !== 'object') {
         throw new Error('缺少有效的截图区域 region');
@@ -333,9 +521,17 @@ export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = 
       }
 
       const pngBuf = encodePngFromBgra(scaled.width, scaled.height, scaled.bgra);
+      const scaleX = scaled.width / width;
+      const scaleY = scaled.height / height;
       return {
         format: 'png',
         data: pngBuf.toString('base64'),
+        width: scaled.width,
+        height: scaled.height,
+        sourceRect: { x, y, width, height },
+        scaleX,
+        scaleY,
+        scale: Math.min(scaleX, scaleY),
       };
     },
   };

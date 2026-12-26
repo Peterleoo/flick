@@ -20,6 +20,8 @@ export const MAX_DRAW_STROKE_WIDTH = 64;
 export const DEFAULT_DRAW_FONT_SIZE = 18;
 export const MIN_DRAW_FONT_SIZE = 8;
 export const MAX_DRAW_FONT_SIZE = 128;
+export const DEFAULT_RECT_LABEL_PADDING = 8;
+export const MAX_RECT_LABEL_PADDING = 256;
 
 export const DRAW_SHAPE_TYPES = Object.freeze([
   'text',
@@ -271,6 +273,61 @@ function parseFontSize(raw, fallback = DEFAULT_DRAW_FONT_SIZE) {
   return Math.max(MIN_DRAW_FONT_SIZE, Math.min(MAX_DRAW_FONT_SIZE, Math.round(raw)));
 }
 
+function parseRectPadding(raw, label = 'padding') {
+  if (raw === undefined || raw === null) {
+    return {
+      top: DEFAULT_RECT_LABEL_PADDING,
+      right: DEFAULT_RECT_LABEL_PADDING,
+      bottom: DEFAULT_RECT_LABEL_PADDING,
+      left: DEFAULT_RECT_LABEL_PADDING,
+    };
+  }
+  if (isFiniteNum(raw)) {
+    if (raw < 0) {
+      throw new DrawValidationError(`${label} 不得为负数`);
+    }
+    const p = Math.max(0, Math.min(MAX_RECT_LABEL_PADDING, Math.round(raw)));
+    return { top: p, right: p, bottom: p, left: p };
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const parseSide = (v, fallback, sideName) => {
+      if (v === undefined || v === null) return fallback;
+      if (!isFiniteNum(v) || v < 0) {
+        throw new DrawValidationError(`${label}.${sideName} 必须为非负数`);
+      }
+      return Math.max(0, Math.min(MAX_RECT_LABEL_PADDING, Math.round(v)));
+    };
+    const px = parseSide(raw.x, DEFAULT_RECT_LABEL_PADDING, 'x');
+    const py = parseSide(raw.y, DEFAULT_RECT_LABEL_PADDING, 'y');
+    return {
+      top: parseSide(raw.top, py, 'top'),
+      right: parseSide(raw.right, px, 'right'),
+      bottom: parseSide(raw.bottom, py, 'bottom'),
+      left: parseSide(raw.left, px, 'left'),
+    };
+  }
+  throw new DrawValidationError(`${label} 必须为非负数或边距对象`);
+}
+
+function resolveLabelTextColor(shape, { fillColor, strokeColor, primaryColor }) {
+  if (shape.textColor !== undefined && shape.textColor !== null && shape.textColor !== '') {
+    return parseDrawColor(shape.textColor);
+  }
+  if (fillColor && fillColor.alpha >= 128) {
+    const [r, g, b] = fillColor.colorRgb;
+    const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+    return {
+      colorRgb: luminance > 160 ? [24, 24, 28] : [255, 255, 255],
+      alpha: DEFAULT_DRAW_ALPHA,
+    };
+  }
+  const base = strokeColor ?? primaryColor;
+  return {
+    colorRgb: [base.colorRgb[0], base.colorRgb[1], base.colorRgb[2]],
+    alpha: base.alpha,
+  };
+}
+
 function parseOptionalDrawColor(raw, { treatNullAsNone = true } = {}) {
   if (raw === undefined) {
     return { state: 'unset' };
@@ -353,6 +410,9 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     `第 ${index} 个图形 strokeWidth`
   );
 
+  const measureTextFn =
+    typeof defaults.measureText === 'function' ? defaults.measureText : measureFallbackDrawText;
+
   if (type === 'text') {
     const parsedColor = parseDrawColor(shape.color, {
       fallbackRgb: defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
@@ -365,21 +425,107 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       throw new DrawValidationError(`第 ${index} 个 text 图形缺少非空 text`, { index });
     }
     const fontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
+    const measured = measureTextFn(shape.text, fontSize);
+    const measuredWidth =
+      measured && isFiniteNum(measured.width) && measured.width > 0
+        ? Math.ceil(measured.width)
+        : measureFallbackDrawText(shape.text, fontSize).width;
+    const measuredHeight =
+      measured && isFiniteNum(measured.height) && measured.height > 0
+        ? Math.ceil(measured.height)
+        : measureFallbackDrawText(shape.text, fontSize).height;
     return {
       type: 'text',
       x: Math.round(shape.x),
       y: Math.round(shape.y),
       text: shape.text,
       fontSize,
+      measuredWidth,
+      measuredHeight,
       colorRgb: parsedColor.colorRgb,
       alpha: parsedColor.alpha,
     };
   }
 
   if (type === 'rect') {
+    if (!isFiniteNum(shape.x) || !isFiniteNum(shape.y)) {
+      throw new DrawValidationError(`第 ${index} 个 rect 图形缺少有效 x/y 坐标`, { index });
+    }
+    const isLabelMode = shape.text !== undefined && shape.text !== null;
+    if (isLabelMode) {
+      if (typeof shape.text !== 'string' || shape.text.length === 0) {
+        throw new DrawValidationError(`第 ${index} 个 rect 图形 label 模式需要非空 text`, {
+          index,
+        });
+      }
+      const fontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
+      const padding = parseRectPadding(shape.padding, `第 ${index} 个 rect 图形 padding`);
+      const measured = measureTextFn(shape.text, fontSize);
+      const textWidth =
+        measured && isFiniteNum(measured.width) && measured.width > 0
+          ? Math.ceil(measured.width)
+          : measureFallbackDrawText(shape.text, fontSize).width;
+      const textHeight =
+        measured && isFiniteNum(measured.height) && measured.height > 0
+          ? Math.ceil(measured.height)
+          : measureFallbackDrawText(shape.text, fontSize).height;
+
+      const autoWidth = Math.max(1, textWidth + padding.left + padding.right);
+      const autoHeight = Math.max(1, textHeight + padding.top + padding.bottom);
+
+      let width = autoWidth;
+      if (shape.width !== undefined && shape.width !== null) {
+        if (!isFiniteNum(shape.width) || shape.width <= 0) {
+          throw new DrawValidationError(`第 ${index} 个 rect 图形 width 必须为正数`, { index });
+        }
+        width = Math.max(Math.round(shape.width), autoWidth);
+      }
+
+      let height = autoHeight;
+      if (shape.height !== undefined && shape.height !== null) {
+        if (!isFiniteNum(shape.height) || shape.height <= 0) {
+          throw new DrawValidationError(`第 ${index} 个 rect 图形 height 必须为正数`, { index });
+        }
+        height = Math.max(Math.round(shape.height), autoHeight);
+      }
+
+      const { fillColor, strokeColor } = resolveShapeFillAndStroke(shape, index, defaults);
+      const primaryColor = strokeColor ?? fillColor;
+      const textColor = resolveLabelTextColor(shape, { fillColor, strokeColor, primaryColor });
+      const rx = Math.round(shape.x);
+      const ry = Math.round(shape.y);
+      const innerW = Math.max(0, width - padding.left - padding.right);
+      const innerH = Math.max(0, height - padding.top - padding.bottom);
+      const textX = Math.round(rx + padding.left + Math.max(0, innerW - textWidth) / 2);
+      const textY = Math.round(ry + padding.top + Math.max(0, innerH - textHeight) / 2);
+
+      return {
+        type: 'rect',
+        labelMode: true,
+        x: rx,
+        y: ry,
+        width,
+        height,
+        text: shape.text,
+        fontSize,
+        padding,
+        textX,
+        textY,
+        measuredWidth: textWidth,
+        measuredHeight: textHeight,
+        textColorRgb: textColor.colorRgb,
+        textAlpha: textColor.alpha,
+        strokeWidth,
+        strokeRgb: strokeColor ? strokeColor.colorRgb : null,
+        strokeAlpha: strokeColor ? strokeColor.alpha : 0,
+        fillRgb: fillColor ? fillColor.colorRgb : null,
+        fillAlpha: fillColor ? fillColor.alpha : 0,
+        colorRgb: primaryColor.colorRgb,
+        alpha: primaryColor.alpha,
+      };
+    }
+
     if (
-      !isFiniteNum(shape.x) ||
-      !isFiniteNum(shape.y) ||
       !isFiniteNum(shape.width) ||
       !isFiniteNum(shape.height) ||
       shape.width <= 0 ||
@@ -471,7 +617,7 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
 /**
  * 校验并规范化 POST /v1/draw 请求体。
  */
-export function validateDrawRequest(body) {
+export function validateDrawRequest(body, { measureText = null } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new DrawValidationError('请求体必须为 JSON 对象');
   }
@@ -539,6 +685,7 @@ export function validateDrawRequest(body) {
       strokeExplicit: groupStrokeExplicit,
       fillColor: groupFillColor,
       strokeWidth: groupStrokeWidth,
+      measureText,
     })
   );
 
@@ -569,6 +716,9 @@ export function summarizeDrawShape(shape) {
       y: shape.y,
       width: shape.width,
       height: shape.height,
+      ...(typeof shape.text === 'string' && shape.text.length > 0
+        ? { textLength: shape.text.length }
+        : {}),
     };
   }
   if (shape.type === 'circle' || shape.type === 'ellipse') {
@@ -659,7 +809,13 @@ export function computeShapeBounds(shape) {
     };
   }
   if (shape.type === 'text') {
-    const box = estimateTextBox(shape.text, shape.fontSize);
+    const box =
+      isFiniteNum(shape.measuredWidth) &&
+      shape.measuredWidth > 0 &&
+      isFiniteNum(shape.measuredHeight) &&
+      shape.measuredHeight > 0
+        ? { width: shape.measuredWidth, height: shape.measuredHeight }
+        : measureFallbackDrawText(shape.text, shape.fontSize);
     return {
       left: Math.floor(shape.x - 2),
       top: Math.floor(shape.y - 2),
@@ -714,6 +870,68 @@ export function computeDrawBounds(shapes, { clipRect = null } = {}) {
   const width = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(1, right - left));
   const height = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(1, bottom - top));
   return { x: left, y: top, width, height };
+}
+
+/**
+ * 纯函数：使用内置 5x7 字形表精确计算回退栅格化文字的像素宽高（与 rasterizeFallbackDrawTextMask 共享完全一致的布局）。
+ */
+export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
+  const fs = parseFontSize(fontSize);
+  const lines = String(text ?? '').split(/\r?\n/);
+  const glyphW = 5;
+  const glyphH = 7;
+  const gapCols = 1;
+  const scale = Math.max(1, fs / glyphH);
+  const lineGapPx = Math.max(2, Math.round(fs * 0.28));
+  const linePxH = Math.ceil(glyphH * scale);
+
+  let maxCols = 0;
+  for (const line of lines) {
+    const count = Array.from(line).length;
+    const cols = count > 0 ? count * glyphW + (count - 1) * gapCols : 0;
+    if (cols > maxCols) maxCols = cols;
+  }
+  if (maxCols === 0) return { width: 0, height: 0 };
+
+  const width = Math.max(1, Math.ceil(maxCols * scale) + 2);
+  const height = Math.max(
+    1,
+    lines.length * linePxH + Math.max(0, lines.length - 1) * lineGapPx + 2
+  );
+  return { width, height };
+}
+
+/**
+ * 测量标注文字实际像素宽高：优先走与渲染相同的 native GDI 测宽路径，无 GDI 时回退内置 5x7 测宽。
+ */
+export function measureDrawText(
+  text,
+  fontSize = DEFAULT_DRAW_FONT_SIZE,
+  { native = null, maxWidth = MAX_DRAW_CANVAS_DIM, maxHeight = MAX_DRAW_CANVAS_DIM } = {}
+) {
+  if (typeof text !== 'string') {
+    throw new DrawValidationError('text 必须为字符串');
+  }
+  const fs = parseFontSize(fontSize, DEFAULT_DRAW_FONT_SIZE);
+  if (text.length === 0) {
+    return { width: 0, height: 0, fontSize: fs };
+  }
+  if (native && typeof native.measureDrawText === 'function') {
+    try {
+      const m = native.measureDrawText({ text, fontSize: fs, maxWidth, maxHeight });
+      if (m && isFiniteNum(m.width) && m.width > 0 && isFiniteNum(m.height) && m.height > 0) {
+        return {
+          width: Math.ceil(m.width),
+          height: Math.ceil(m.height),
+          fontSize: fs,
+        };
+      }
+    } catch {
+      // 回退到内置 5x7 测宽
+    }
+  }
+  const fb = measureFallbackDrawText(text, fs);
+  return { width: fb.width, height: fb.height, fontSize: fs };
 }
 
 /**
@@ -1212,11 +1430,24 @@ function drawArrowOnBuffer(buf, width, height, shape, ox, oy) {
   }
 }
 
-function drawTextOnBuffer(buf, width, height, shape, ox, oy, textRasterizer) {
+function drawTextOnBuffer(
+  buf,
+  width,
+  height,
+  shape,
+  ox,
+  oy,
+  textRasterizer,
+  { skipShadow = false, clipLocalRect = null, onTextRasterized = null, sourceShape = shape } = {}
+) {
   const lx = Math.floor(shape.x - ox);
   const ly = Math.floor(shape.y - oy);
-  const maxWidth = Math.max(1, width - Math.max(0, lx));
-  const maxHeight = Math.max(1, height - Math.max(0, ly));
+  const maxWidth = clipLocalRect
+    ? Math.max(1, Math.min(width - Math.max(0, lx), clipLocalRect.right - lx))
+    : Math.max(1, width - Math.max(0, lx));
+  const maxHeight = clipLocalRect
+    ? Math.max(1, Math.min(height - Math.max(0, ly), clipLocalRect.bottom - ly))
+    : Math.max(1, height - Math.max(0, ly));
 
   let raster = null;
   if (typeof textRasterizer === 'function') {
@@ -1235,39 +1466,50 @@ function drawTextOnBuffer(buf, width, height, shape, ox, oy, textRasterizer) {
   }
   if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) return;
 
+  if (typeof onTextRasterized === 'function') {
+    onTextRasterized(sourceShape, { width: raster.width, height: raster.height });
+  }
+
+  const minClipX = clipLocalRect ? Math.max(0, clipLocalRect.left) : 0;
+  const maxClipX = clipLocalRect ? Math.min(width, clipLocalRect.right) : width;
+  const minClipY = clipLocalRect ? Math.max(0, clipLocalRect.top) : 0;
+  const maxClipY = clipLocalRect ? Math.min(height, clipLocalRect.bottom) : height;
+
   const cr = shape.colorRgb[0] / 255;
   const cg = shape.colorRgb[1] / 255;
   const cb = shape.colorRgb[2] / 255;
   const baseA = (shape.alpha ?? DEFAULT_DRAW_ALPHA) / 255;
-  const shadowA = baseA * 0.45;
-  const sr = 16 / 255;
-  const sg = 16 / 255;
-  const sb = 20 / 255;
 
-  // 1px 柔和暗色阴影防浅色桌面融合
-  for (let ty = 0; ty < raster.height; ty++) {
-    const dy = ly + ty + 1;
-    if (dy < 0 || dy >= height) continue;
-    const rowOff = ty * raster.width;
-    for (let tx = 0; tx < raster.width; tx++) {
-      const m = raster.mask[rowOff + tx];
-      if (m === 0) continue;
-      const dx = lx + tx + 1;
-      if (dx < 0 || dx >= width) continue;
-      blendPixelPremulBGRA(buf, width, height, dx, dy, sr, sg, sb, (m / 255) * shadowA);
+  // 1px 柔和暗色阴影防浅色桌面融合（实心 label 框内无需阴影）
+  if (!skipShadow) {
+    const shadowA = baseA * 0.45;
+    const sr = 16 / 255;
+    const sg = 16 / 255;
+    const sb = 20 / 255;
+    for (let ty = 0; ty < raster.height; ty++) {
+      const dy = ly + ty + 1;
+      if (dy < minClipY || dy >= maxClipY) continue;
+      const rowOff = ty * raster.width;
+      for (let tx = 0; tx < raster.width; tx++) {
+        const m = raster.mask[rowOff + tx];
+        if (m === 0) continue;
+        const dx = lx + tx + 1;
+        if (dx < minClipX || dx >= maxClipX) continue;
+        blendPixelPremulBGRA(buf, width, height, dx, dy, sr, sg, sb, (m / 255) * shadowA);
+      }
     }
   }
 
   // 主体标注文字
   for (let ty = 0; ty < raster.height; ty++) {
     const dy = ly + ty;
-    if (dy < 0 || dy >= height) continue;
+    if (dy < minClipY || dy >= maxClipY) continue;
     const rowOff = ty * raster.width;
     for (let tx = 0; tx < raster.width; tx++) {
       const m = raster.mask[rowOff + tx];
       if (m === 0) continue;
       const dx = lx + tx;
-      if (dx < 0 || dx >= width) continue;
+      if (dx < minClipX || dx >= maxClipX) continue;
       blendPixelPremulBGRA(buf, width, height, dx, dy, cr, cg, cb, (m / 255) * baseA);
     }
   }
@@ -1277,7 +1519,12 @@ function drawTextOnBuffer(buf, width, height, shape, ox, oy, textRasterizer) {
  * 纯函数：将一组屏幕绝对坐标图形栅格化为 32bpp 预乘 Alpha BGRA 像素缓冲区
  * （供 UpdateLayeredWindow + AC_SRC_ALPHA 使用，透明底）。
  */
-export function buildDrawPixelsBGRA({ bounds, shapes = [], textRasterizer = null } = {}) {
+export function buildDrawPixelsBGRA({
+  bounds,
+  shapes = [],
+  textRasterizer = null,
+  onTextRasterized = null,
+} = {}) {
   const effectiveBounds = bounds ?? computeDrawBounds(shapes);
   if (!effectiveBounds || effectiveBounds.width <= 0 || effectiveBounds.height <= 0) {
     return Buffer.alloc(0);
@@ -1289,6 +1536,37 @@ export function buildDrawPixelsBGRA({ bounds, shapes = [], textRasterizer = null
     if (!shape || typeof shape !== 'object') continue;
     if (shape.type === 'rect') {
       drawRectOnBuffer(buf, width, height, shape, ox, oy);
+      if (shape.labelMode && typeof shape.text === 'string' && shape.text.length > 0) {
+        const clipLocalRect = {
+          left: Math.floor(shape.x - ox),
+          top: Math.floor(shape.y - oy),
+          right: Math.ceil(shape.x + shape.width - ox),
+          bottom: Math.ceil(shape.y + shape.height - oy),
+        };
+        drawTextOnBuffer(
+          buf,
+          width,
+          height,
+          {
+            type: 'text',
+            x: shape.textX,
+            y: shape.textY,
+            text: shape.text,
+            fontSize: shape.fontSize,
+            colorRgb: shape.textColorRgb ?? shape.colorRgb,
+            alpha: shape.textAlpha ?? shape.alpha,
+          },
+          ox,
+          oy,
+          textRasterizer,
+          {
+            skipShadow: Boolean(shape.fillRgb && shape.fillAlpha >= 128),
+            clipLocalRect,
+            onTextRasterized,
+            sourceShape: shape,
+          }
+        );
+      }
     } else if (shape.type === 'circle' || shape.type === 'ellipse') {
       drawEllipseOnBuffer(buf, width, height, shape, ox, oy);
     } else if (shape.type === 'line') {
@@ -1296,7 +1574,10 @@ export function buildDrawPixelsBGRA({ bounds, shapes = [], textRasterizer = null
     } else if (shape.type === 'arrow') {
       drawArrowOnBuffer(buf, width, height, shape, ox, oy);
     } else if (shape.type === 'text') {
-      drawTextOnBuffer(buf, width, height, shape, ox, oy, textRasterizer);
+      drawTextOnBuffer(buf, width, height, shape, ox, oy, textRasterizer, {
+        onTextRasterized,
+        sourceShape: shape,
+      });
     }
   }
 
@@ -1391,7 +1672,11 @@ export function createDrawManager({
     return all;
   }
 
-  function syncOverlay() {
+  function measureTextInternal(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
+    return measureDrawText(text, fontSize, { native });
+  }
+
+  function syncOverlay({ onTextRasterized = null } = {}) {
     if (disposed || !native) return;
     if (groups.size === 0) {
       hideDrawWindow();
@@ -1417,7 +1702,12 @@ export function createDrawManager({
           height: bounds.height,
           shapes: allShapes,
           renderPixels: (textRasterizer) =>
-            buildDrawPixelsBGRA({ bounds, shapes: allShapes, textRasterizer }),
+            buildDrawPixelsBGRA({
+              bounds,
+              shapes: allShapes,
+              textRasterizer,
+              onTextRasterized,
+            }),
         })
       );
       if (typeof native.pumpMessages === 'function') {
@@ -1506,12 +1796,31 @@ export function createDrawManager({
   }
 
   return {
+    measure(body = {}) {
+      if (disposed) {
+        return { statusCode: 500, body: { ok: false, error: 'draw overlay 已释放' } };
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new DrawValidationError('请求体必须为 JSON 对象');
+      }
+      const measured = measureTextInternal(body.text, body.fontSize);
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          width: measured.width,
+          height: measured.height,
+          fontSize: measured.fontSize,
+        },
+      };
+    },
+
     draw(body, { controller } = {}) {
       if (disposed) {
         return { statusCode: 500, body: { ok: false, error: 'draw overlay 已释放' } };
       }
 
-      const validated = validateDrawRequest(body);
+      const validated = validateDrawRequest(body, { measureText: measureTextInternal });
 
       if (safety?.checkEmergencyStop?.()) {
         return {
@@ -1583,7 +1892,46 @@ export function createDrawManager({
         }
       }
 
-      syncOverlay();
+      const rasterizedSizes = new Map();
+      syncOverlay({
+        onTextRasterized: (shapeRef, dims) => {
+          rasterizedSizes.set(shapeRef, dims);
+        },
+      });
+
+      const texts = [];
+      for (let idx = 0; idx < validated.shapes.length; idx++) {
+        const s = validated.shapes[idx];
+        if (s.type === 'text') {
+          const actual = rasterizedSizes.get(s);
+          texts.push({
+            index: idx,
+            type: 'text',
+            x: s.x,
+            y: s.y,
+            fontSize: s.fontSize,
+            width: actual ? actual.width : s.measuredWidth,
+            height: actual ? actual.height : s.measuredHeight,
+          });
+        } else if (s.type === 'rect' && s.labelMode) {
+          const actual = rasterizedSizes.get(s);
+          texts.push({
+            index: idx,
+            type: 'rect',
+            x: s.textX,
+            y: s.textY,
+            fontSize: s.fontSize,
+            width: actual ? actual.width : s.measuredWidth,
+            height: actual ? actual.height : s.measuredHeight,
+            rect: {
+              x: s.x,
+              y: s.y,
+              width: s.width,
+              height: s.height,
+            },
+          });
+        }
+      }
 
       // 审计日志只记类型/坐标/文字长度，绝不记原文
       safety?.logAction?.({
@@ -1607,6 +1955,7 @@ export function createDrawManager({
           shapeCount: validated.shapes.length,
           activeCount: groups.size,
           evictedIds,
+          texts,
         },
       };
     },

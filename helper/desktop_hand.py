@@ -11,6 +11,7 @@ Token 仅从环境变量 FLICK_TOKEN 或 ~/.config/flick/token 读取，不硬�
 
 import argparse
 import json
+import math
 import os
 import socket
 import subprocess
@@ -30,6 +31,7 @@ CONTROLLER_HEADER = "X-Flick-Controller"
 CONTROLLER_ENV_VAR = "FLICK_CONTROLLER"
 DEFAULT_CONTROLLER = "muse"
 DEFAULT_TIMEOUT = 30
+DEFAULT_SCREENSHOT_MAX_LONG_EDGE = 1280
 
 
 def _resolve_controller(controller=None):
@@ -166,6 +168,121 @@ def load_token(token_file=None):
     raise DesktopHandError(
         f"未配置 Flick token：请设置环境变量 {TOKEN_ENV_VAR} 或写入 {DEFAULT_TOKEN_FILE}"
     )
+
+
+def _first_not_none(*values):
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
+def _resolve_screenshot_transform(observe_result):
+    """从 observe 响应解析截图坐标到屏幕绝对坐标的仿射参数 (origin_x, origin_y, scale_x, scale_y)。"""
+    if not isinstance(observe_result, dict):
+        raise ValueError("observe_result 必须为 dict")
+
+    display = observe_result.get("display")
+    display_dict = display if isinstance(display, dict) else {}
+    display_shot = display_dict.get("screenshot")
+    display_shot = display_shot if isinstance(display_shot, dict) else {}
+
+    shot = observe_result.get("screenshot")
+    shot_dict = shot if isinstance(shot, dict) else {}
+
+    win = observe_result.get("window")
+    win_rect = (
+        win.get("rect")
+        if isinstance(win, dict) and isinstance(win.get("rect"), dict)
+        else None
+    )
+
+    source_rect = _first_not_none(
+        shot_dict.get("sourceRect"),
+        display_shot.get("sourceRect"),
+        win_rect,
+        display_dict.get("virtualScreen"),
+    )
+    if not isinstance(source_rect, dict):
+        raise ValueError("observe_result 缺少可用的坐标映射信息（display.screenshot / window.rect）")
+
+    try:
+        origin_x = float(source_rect.get("x", 0))
+        origin_y = float(source_rect.get("y", 0))
+        src_w = float(source_rect.get("width", 0))
+        src_h = float(source_rect.get("height", 0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("observe_result 中 sourceRect 数值无效") from exc
+
+    if not (
+        math.isfinite(origin_x)
+        and math.isfinite(origin_y)
+        and math.isfinite(src_w)
+        and math.isfinite(src_h)
+    ):
+        raise ValueError("observe_result 中 sourceRect 包含非有限数值")
+
+    shot_w = _first_not_none(shot_dict.get("width"), display_shot.get("width"))
+    shot_h = _first_not_none(shot_dict.get("height"), display_shot.get("height"))
+    scale_x = _first_not_none(shot_dict.get("scaleX"), display_shot.get("scaleX"))
+    scale_y = _first_not_none(shot_dict.get("scaleY"), display_shot.get("scaleY"))
+    scale_uniform = _first_not_none(shot_dict.get("scale"), display_shot.get("scale"))
+
+    if scale_x is not None and scale_y is not None:
+        sx = float(scale_x)
+        sy = float(scale_y)
+    elif shot_w is not None and shot_h is not None and src_w > 0 and src_h > 0:
+        sx = float(shot_w) / src_w
+        sy = float(shot_h) / src_h
+    elif scale_uniform is not None:
+        sx = float(scale_uniform)
+        sy = float(scale_uniform)
+    elif src_w > 0 and src_h > 0:
+        max_long_edge = float(
+            _first_not_none(
+                display_dict.get("screenshotMaxLongEdge"), DEFAULT_SCREENSHOT_MAX_LONG_EDGE
+            )
+        )
+        if not math.isfinite(max_long_edge) or max_long_edge <= 0:
+            raise ValueError("observe_result 中 screenshotMaxLongEdge 无效")
+        long_edge = max(src_w, src_h)
+        if long_edge <= max_long_edge:
+            dst_w, dst_h = src_w, src_h
+        elif src_w >= src_h:
+            dst_w = max_long_edge
+            dst_h = max(1.0, round((src_h * max_long_edge) / src_w))
+        else:
+            dst_h = max_long_edge
+            dst_w = max(1.0, round((src_w * max_long_edge) / src_h))
+        sx = dst_w / src_w
+        sy = dst_h / src_h
+    else:
+        raise ValueError("observe_result 缺少有效的截图尺寸或缩放比")
+
+    if not (math.isfinite(sx) and math.isfinite(sy) and sx > 0 and sy > 0):
+        raise ValueError(f"非法截图缩放比: scaleX={sx}, scaleY={sy}")
+
+    return origin_x, origin_y, sx, sy
+
+
+def screenshot_to_screen(x, y, observe_result):
+    """将 observe 降采样截图中的像素坐标 (x, y) 换算为 Windows 屏幕绝对坐标 (screen_x, screen_y)。"""
+    fx = float(x)
+    fy = float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        raise ValueError("x/y 必须为有限数值")
+    origin_x, origin_y, scale_x, scale_y = _resolve_screenshot_transform(observe_result)
+    return (int(round(origin_x + fx / scale_x)), int(round(origin_y + fy / scale_y)))
+
+
+def screen_to_screenshot(x, y, observe_result):
+    """将 Windows 屏幕绝对坐标 (x, y) 换算为 observe 降采样截图中的像素坐标 (shot_x, shot_y)。"""
+    fx = float(x)
+    fy = float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        raise ValueError("x/y 必须为有限数值")
+    origin_x, origin_y, scale_x, scale_y = _resolve_screenshot_transform(observe_result)
+    return ((fx - origin_x) * scale_x, (fy - origin_y) * scale_y)
 
 
 def _extract_error_detail(raw_bytes, fallback):
@@ -388,6 +505,13 @@ class DesktopHandClient:
         body = {} if id is None else {"id": id}
         return self._request("POST", "/v1/draw/clear", body)
 
+    def measure_draw(self, text, font_size=None):
+        """调用 POST /v1/draw/measure 测量标注文字实际像素宽高（与渲染同 GDI 路径）。"""
+        body = {"text": text}
+        if font_size is not None:
+            body["fontSize"] = font_size
+        return self._request("POST", "/v1/draw/measure", body)
+
     def stop(self, clear=None):
         """触发急停，中止执行并置 stopped 状态。"""
         body = {} if clear is None else {"clear": bool(clear)}
@@ -558,6 +682,26 @@ def clear_draw(
         timeout=timeout,
         controller=controller,
     ).clear_draw(id=id)
+
+
+def measure_draw(
+    text,
+    font_size=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+    controller=None,
+):
+    """调用 POST /v1/draw/measure 测量标注文字实际像素宽高（与渲染同 GDI 路径）。"""
+    return DesktopHandClient(
+        base_url=base_url,
+        token=token,
+        token_file=token_file,
+        timeout=timeout,
+        controller=controller,
+    ).measure_draw(text=text, font_size=font_size)
 
 
 def stop(

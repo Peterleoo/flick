@@ -1143,3 +1143,43 @@ test('停法冗余端到端：托盘右键/双击禁用与 Ctrl+Alt+Esc 热键�
     await new Promise((r) => server.close(r));
   }
 });
+
+test('GET /v1/status 与 POST /v1/observe 均返回 display 校准信息', async () => {
+  const ctx = await startTestDaemon();
+  const headers = {
+    Authorization: `Bearer ${ctx.token}`,
+    'Content-Type': 'application/json',
+  };
+  try {
+    const stRes = await fetch(`${ctx.baseUrl}/v1/status`, { headers });
+    assert.equal(stRes.status, 200);
+    const st = await stRes.json();
+    assert.ok(st.display);
+    assert.deepEqual(st.display.physical, { width: 1920, height: 1080 });
+    assert.deepEqual(st.display.virtualScreen, { x: 0, y: 0, width: 1920, height: 1080 });
+    assert.equal(st.display.screenshotMaxLongEdge, 1280);
+    assert.deepEqual(st.display.screenshot.sourceRect, { x: 0, y: 0, width: 1920, height: 1080 });
+    assert.equal(st.display.screenshot.width, 1280);
+    assert.equal(st.display.screenshot.height, 720);
+    assert.ok(Math.abs(st.display.screenshot.scaleX - 1280 / 1920) < 1e-9);
+    assert.ok(Math.abs(st.display.screenshot.scaleY - 720 / 1080) < 1e-9);
+
+    const obsRes = await fetch(`${ctx.baseUrl}/v1/observe`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ screenshot: true }),
+    });
+    assert.equal(obsRes.status, 200);
+    const obs = await obsRes.json();
+    assert.ok(obs.display);
+    assert.deepEqual(obs.display.physical, { width: 1920, height: 1080 });
+    assert.deepEqual(obs.display.virtualScreen, { x: 0, y: 0, width: 1920, height: 1080 });
+    // 测试窗口 rect 为 400x300（未超过 1280），缩放比为 1
+    assert.deepEqual(obs.display.screenshot.sourceRect, { x: 0, y: 0, width: 400, height: 300 });
+    assert.equal(obs.display.screenshot.width, 400);
+    assert.equal(obs.display.screenshot.height, 300);
+    assert.equal(obs.display.screenshot.scale, 1);
+  } finally {
+    await ctx.close();
+  }
+});

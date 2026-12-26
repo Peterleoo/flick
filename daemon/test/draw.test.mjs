@@ -7,9 +7,12 @@ import {
   DEFAULT_DRAW_ALPHA,
   DEFAULT_DRAW_COLOR_RGB,
   DEFAULT_DRAW_TTL_MS,
+  DEFAULT_RECT_LABEL_PADDING,
   DrawValidationError,
   MAX_DRAW_GROUPS,
   MAX_DRAW_TTL_MS,
+  measureDrawText,
+  measureFallbackDrawText,
   normalizeDrawShape,
   parseDrawColor,
   summarizeDrawShape,
@@ -1050,4 +1053,421 @@ test('Win32 标注绘制异常只记日志不抛错，dispose 幂等销毁窗口
     drawManager.dispose();
   });
   assert.ok(warns.length > 0);
+});
+
+function measureRenderedInkBounds(bgra, width, height) {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const a = bgra[(y * width + x) * 4 + 3];
+      if (a > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return null;
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX + 1,
+    height: maxY - minY + 1,
+  };
+}
+
+/**
+ * 构造模拟 Windows GDI 测宽与渲染同路径的 native stub：
+ * measureDrawText 与 renderDrawOverlay 的 textRasterizer 共享完全一致的字符测宽计算。
+ */
+function createGdiStubTextPair() {
+  function calcSize(text, fontSize = 18) {
+    const fs = Math.max(8, Math.min(128, Math.round(Number(fontSize) || 18)));
+    const lines = String(text ?? '').split(/\r?\n/);
+    let maxW = 0;
+    for (const line of lines) {
+      let lw = 0;
+      for (const ch of Array.from(line)) {
+        lw += (ch.codePointAt(0) ?? 0) > 0x7f ? Math.round(fs * 1.0) : Math.round(fs * 0.6);
+      }
+      if (lw > maxW) maxW = lw;
+    }
+    if (maxW === 0) return { width: 0, height: 0 };
+    const lineH = Math.ceil(fs * 1.3);
+    return {
+      width: maxW + 4,
+      height: lines.length * lineH + 4,
+    };
+  }
+
+  function measureDrawText({ text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 }) {
+    if (!text) return { width: 0, height: 0 };
+    const s = calcSize(text, fontSize);
+    return {
+      width: Math.max(1, Math.min(Math.floor(maxWidth), s.width)),
+      height: Math.max(1, Math.min(Math.floor(maxHeight), s.height)),
+    };
+  }
+
+  function textRasterizer(text, { fontSize = 18, maxWidth = 4096, maxHeight = 4096 } = {}) {
+    const s = measureDrawText({ text, fontSize, maxWidth, maxHeight });
+    if (s.width <= 0 || s.height <= 0) return null;
+    const mask = new Uint8Array(s.width * s.height);
+    // 在 [1, w-2] x [1, h-2] 内写入文字墨迹像素，模拟 GDI 抗锯齿字形占满测宽范围
+    const x0 = Math.min(1, s.width - 1);
+    const x1 = Math.max(x0, s.width - 2);
+    const y0 = Math.min(1, s.height - 1);
+    const y1 = Math.max(y0, s.height - 2);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        mask[y * s.width + x] = 255;
+      }
+    }
+    return { width: s.width, height: s.height, mask };
+  }
+
+  return { measureDrawText, textRasterizer };
+}
+
+test('文字测宽与渲染宽差 <= 4px（stub GDI 同路径 + 回退 5x7 路径）与 POST /v1/draw/measure', async () => {
+  const token = 'measure-token-0123456789abcdef';
+  const gdiStub = createGdiStubTextPair();
+  const { native: baseNative, calls } = createDrawNativeStub();
+  const native = {
+    ...baseNative,
+    measureDrawText: gdiStub.measureDrawText,
+    renderDrawOverlay(hwnd, opts) {
+      const pixels =
+        typeof opts.renderPixels === 'function'
+          ? opts.renderPixels(gdiStub.textRasterizer)
+          : opts.pixels;
+      calls.push({
+        op: 'renderDrawOverlay',
+        hwnd,
+        x: opts.x,
+        y: opts.y,
+        width: opts.width,
+        height: opts.height,
+        shapes: opts.shapes,
+        pixels,
+      });
+      return true;
+    },
+  };
+
+  const drawManager = createDrawManager({ native });
+  const server = createDaemonServer({ token, drawManager });
+  const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. POST /v1/draw/measure 鉴权与参数校验
+    const unauth = await fetch(`${baseUrl}/v1/draw/measure`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hello' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const badReq = await fetch(`${baseUrl}/v1/draw/measure`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text: 123 }),
+    });
+    assert.equal(badReq.status, 400);
+
+    const badFs = await fetch(`${baseUrl}/v1/draw/measure`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text: 'ok', fontSize: 0 }),
+    });
+    assert.equal(badFs.status, 400);
+
+    const emptyRes = await fetch(`${baseUrl}/v1/draw/measure`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text: '' }),
+    });
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(await emptyRes.json(), { ok: true, width: 0, height: 0, fontSize: 18 });
+
+    // 2. stub GDI 路径：多组中英文/多行/字号下，测宽与渲染像素宽差 <= 4px，且 draw 响应 texts 精确返回宽高
+    const samples = [
+      { text: 'Submit', fontSize: 18 },
+      { text: '点击确认按钮', fontSize: 22 },
+      { text: 'Flick 标注测试 123', fontSize: 16 },
+      { text: 'Line 1\n第二行更长一点', fontSize: 24 },
+    ];
+
+    for (const s of samples) {
+      const mRes = await fetch(`${baseUrl}/v1/draw/measure`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ text: s.text, fontSize: s.fontSize }),
+      });
+      assert.equal(mRes.status, 200);
+      const measured = await mRes.json();
+      assert.equal(measured.ok, true);
+      assert.equal(measured.fontSize, s.fontSize);
+      assert.ok(measured.width > 0 && measured.height > 0);
+
+      const dRes = await fetch(`${baseUrl}/v1/draw`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: 'measure_cmp',
+          shapes: [{ type: 'text', x: 100, y: 120, text: s.text, fontSize: s.fontSize }],
+        }),
+      });
+      assert.equal(dRes.status, 200);
+      const drawBody = await dRes.json();
+      assert.equal(drawBody.texts.length, 1);
+      assert.equal(drawBody.texts[0].type, 'text');
+      assert.equal(drawBody.texts[0].index, 0);
+      assert.equal(drawBody.texts[0].width, measured.width);
+      assert.equal(drawBody.texts[0].height, measured.height);
+
+      const lastRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      const ink = measureRenderedInkBounds(lastRender.pixels, lastRender.width, lastRender.height);
+      assert.ok(ink, '渲染文字像素不应为空');
+      assert.ok(
+        Math.abs(measured.width - ink.width) <= 4,
+        `GDI stub 测宽(${measured.width})与渲染宽(${ink.width})差应 <= 4px`
+      );
+      assert.ok(
+        Math.abs(measured.height - ink.height) <= 4,
+        `GDI stub 测高(${measured.height})与渲染高(${ink.height})差应 <= 4px`
+      );
+    }
+
+    // 3. 回退 5x7 路径（无 native.measureDrawText）：测宽与渲染像素宽差同样 <= 4px
+    const fallbackSamples = [
+      { text: 'HELLO', fontSize: 14 },
+      { text: 'Click Here', fontSize: 18 },
+      { text: '中文标注', fontSize: 20 },
+      { text: 'RowA\nRowBBBBB', fontSize: 24 },
+    ];
+    for (const s of fallbackSamples) {
+      const m = measureDrawText(s.text, s.fontSize);
+      const fb = measureFallbackDrawText(s.text, s.fontSize);
+      assert.equal(m.width, fb.width);
+      assert.equal(m.height, fb.height);
+
+      const norm = normalizeDrawShape({ type: 'text', x: 50, y: 60, text: s.text, fontSize: s.fontSize }, 0);
+      const bounds = computeDrawBounds([norm]);
+      let rasterDims = null;
+      const bgra = buildDrawPixelsBGRA({
+        bounds,
+        shapes: [norm],
+        onTextRasterized: (_shape, dims) => {
+          rasterDims = dims;
+        },
+      });
+      assert.ok(rasterDims);
+      assert.equal(Math.abs(m.width - rasterDims.width), 0);
+      assert.equal(Math.abs(m.height - rasterDims.height), 0);
+
+      const ink = measureRenderedInkBounds(bgra, bounds.width, bounds.height);
+      assert.ok(ink);
+      assert.ok(
+        Math.abs(m.width - ink.width) <= 4,
+        `fallback 测宽(${m.width})与渲染墨迹宽(${ink.width})差应 <= 4px (text="${s.text}")`
+      );
+      assert.ok(
+        Math.abs(m.height - ink.height) <= 4,
+        `fallback 测高(${m.height})与渲染墨迹高(${ink.height})差应 <= 4px (text="${s.text}")`
+      );
+    }
+  } finally {
+    drawManager.dispose();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('rect label 自适应模式：按测宽自动定框、框内画字且自适应框完整包含文字像素、日志不记原文', () => {
+  const gdiStub = createGdiStubTextPair();
+  const logs = [];
+  const { native: baseNative, calls } = createDrawNativeStub();
+  const native = {
+    ...baseNative,
+    measureDrawText: gdiStub.measureDrawText,
+    renderDrawOverlay(hwnd, opts) {
+      const pixels =
+        typeof opts.renderPixels === 'function'
+          ? opts.renderPixels(gdiStub.textRasterizer)
+          : opts.pixels;
+      calls.push({
+        op: 'renderDrawOverlay',
+        hwnd,
+        x: opts.x,
+        y: opts.y,
+        width: opts.width,
+        height: opts.height,
+        shapes: opts.shapes,
+        pixels,
+      });
+      return true;
+    },
+  };
+
+  const safety = new SafetyManager({ native, logSink: (e) => logs.push(e) });
+  const drawManager = createDrawManager({ native, safety });
+
+  try {
+    // 1. 仅传 text + padding + fontSize（不传 width/height），深色填充自动选白色文字
+    const labelText = '秘密按钮标签Secret';
+    const padding = 10;
+    const fontSize = 20;
+    const expectedMeasure = gdiStub.measureDrawText({ text: labelText, fontSize });
+
+    const res = drawManager.draw({
+      id: 'label_solid',
+      shapes: [
+        {
+          type: 'rect',
+          x: 200,
+          y: 150,
+          text: labelText,
+          padding,
+          fontSize,
+          fill: '#2563eb',
+        },
+      ],
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.texts.length, 1);
+    const t0 = res.body.texts[0];
+    assert.equal(t0.type, 'rect');
+    assert.equal(t0.width, expectedMeasure.width);
+    assert.equal(t0.height, expectedMeasure.height);
+    assert.deepEqual(t0.rect, {
+      x: 200,
+      y: 150,
+      width: expectedMeasure.width + padding * 2,
+      height: expectedMeasure.height + padding * 2,
+    });
+    assert.equal(t0.x, 200 + padding);
+    assert.equal(t0.y, 150 + padding);
+
+    // 验证文字严格落在自适应框内部
+    assert.ok(t0.x >= t0.rect.x + padding);
+    assert.ok(t0.y >= t0.rect.y + padding);
+    assert.ok(t0.x + t0.width <= t0.rect.x + t0.rect.width - padding);
+    assert.ok(t0.y + t0.height <= t0.rect.y + t0.rect.height - padding);
+
+    // 像素级校验：无描边实心填充框内同时存在背景蓝色与白色文字像素，且框外零像素泄漏
+    const lastRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+    const rx0 = t0.rect.x - lastRender.x;
+    const ry0 = t0.rect.y - lastRender.y;
+    const rx1 = rx0 + t0.rect.width;
+    const ry1 = ry0 + t0.rect.height;
+
+    let whiteTextPixelsInside = 0;
+    let blueBgPixelsInside = 0;
+    let leakedPixelsOutside = 0;
+    for (let y = 0; y < lastRender.height; y++) {
+      for (let x = 0; x < lastRender.width; x++) {
+        const px = readPixelBGRA(lastRender.pixels, lastRender.width, x, y);
+        const insideRect = x >= rx0 && x < rx1 && y >= ry0 && y < ry1;
+        if (!insideRect) {
+          if (px.a > 0) leakedPixelsOutside++;
+        } else {
+          const insideTextArea =
+            x >= t0.x - lastRender.x &&
+            x < t0.x + t0.width - lastRender.x &&
+            y >= t0.y - lastRender.y &&
+            y < t0.y + t0.height - lastRender.y;
+          if (insideTextArea && px.r > 200 && px.g > 200 && px.b > 200) {
+            whiteTextPixelsInside++;
+          } else if (px.b > px.r + 50) {
+            blueBgPixelsInside++;
+          }
+        }
+      }
+    }
+    assert.equal(leakedPixelsOutside, 0, '自适应无描边 label 框外部不应有任何像素泄漏');
+    assert.ok(whiteTextPixelsInside > 50, `框内应绘制白色文字像素（实际 ${whiteTextPixelsInside}）`);
+    assert.ok(blueBgPixelsInside > 50, `框内 padding 区应保留蓝色底色像素（实际 ${blueBgPixelsInside}）`);
+
+    // 审计日志绝不含 label 原文，只记 textLength
+    const allLogs = JSON.stringify(logs);
+    assert.equal(allLogs.includes('秘密按钮'), false);
+    assert.equal(allLogs.includes('Secret'), false);
+    assert.equal(logs[0].shapes[0].textLength, labelText.length);
+
+    // 2. 空心描边 label 框（回退 5x7 路径）与对象 padding { x, y } + 默认 padding
+    const hollowLabel = normalizeDrawShape(
+      {
+        type: 'rect',
+        x: 80,
+        y: 90,
+        text: 'OK',
+        padding: { x: 12, y: 6 },
+        fontSize: 16,
+        stroke: '#ef4444',
+      },
+      0
+    );
+    const fbOk = measureFallbackDrawText('OK', 16);
+    assert.equal(hollowLabel.width, fbOk.width + 24);
+    assert.equal(hollowLabel.height, fbOk.height + 12);
+    assert.equal(hollowLabel.textX, 80 + 12);
+    assert.equal(hollowLabel.textY, 90 + 6);
+
+    const bounds = computeDrawBounds([hollowLabel]);
+    const bgra = buildDrawPixelsBGRA({ bounds, shapes: [hollowLabel] });
+    // 验证空心框内部文字区存在红色文字像素
+    let redTextInside = 0;
+    for (let y = hollowLabel.textY - bounds.y; y < hollowLabel.textY + fbOk.height - bounds.y; y++) {
+      for (let x = hollowLabel.textX - bounds.x; x < hollowLabel.textX + fbOk.width - bounds.x; x++) {
+        const px = readPixelBGRA(bgra, bounds.width, x, y);
+        if (px.a > 0 && px.r > px.b) redTextInside++;
+      }
+    }
+    assert.ok(redTextInside > 20, `空心自适应框内应有红色文字像素（实际 ${redTextInside}）`);
+
+    // 3. 缺省 padding 使用默认值，显式较大 width/height 时居中包含文字，显式较小 width 自动扩框
+    const defPad = normalizeDrawShape({ type: 'rect', x: 10, y: 10, text: 'Hi' }, 0);
+    const fbHi = measureFallbackDrawText('Hi', 18);
+    assert.equal(defPad.width, fbHi.width + DEFAULT_RECT_LABEL_PADDING * 2);
+    assert.equal(defPad.height, fbHi.height + DEFAULT_RECT_LABEL_PADDING * 2);
+
+    const expanded = normalizeDrawShape(
+      { type: 'rect', x: 10, y: 10, width: 20, height: 10, text: 'Longer Label Text', padding: 6 },
+      0
+    );
+    const fbLong = measureFallbackDrawText('Longer Label Text', 18);
+    assert.equal(expanded.width, fbLong.width + 12);
+    assert.equal(expanded.height, fbLong.height + 12);
+
+    const wider = normalizeDrawShape(
+      { type: 'rect', x: 10, y: 10, width: 300, height: 80, text: 'Hi', padding: 6 },
+      0
+    );
+    assert.equal(wider.width, 300);
+    assert.equal(wider.height, 80);
+    assert.ok(wider.textX > 10 + 6 && wider.textX + fbHi.width < 310 - 6);
+
+    // 4. 非法 label 参数校验
+    assert.throws(
+      () => normalizeDrawShape({ type: 'rect', x: 10, y: 10, text: '' }, 0),
+      DrawValidationError
+    );
+    assert.throws(
+      () => normalizeDrawShape({ type: 'rect', x: 10, y: 10, text: 'ok', padding: -2 }, 0),
+      DrawValidationError
+    );
+  } finally {
+    drawManager.dispose();
+  }
 });

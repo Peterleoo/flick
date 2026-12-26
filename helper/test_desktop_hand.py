@@ -321,6 +321,20 @@ class _MockDaemonServer:
                     )
                     return
 
+                if method == "POST" and self.path == "/v1/draw/measure":
+                    text = (parsed_body or {}).get("text", "")
+                    fs = int((parsed_body or {}).get("fontSize") or 18)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "width": len(text) * max(1, fs // 2) + 4 if text else 0,
+                            "height": int(fs * 1.3) + 4 if text else 0,
+                            "fontSize": fs,
+                        },
+                    )
+                    return
+
                 if method == "POST" and self.path == "/v1/draw/clear":
                     gid = (parsed_body or {}).get("id")
                     self._send_json(
@@ -786,6 +800,167 @@ class DesktopHandClientTests(unittest.TestCase):
                 self.assertTrue(parsed["ok"])
                 if expected_chinese:
                     self.assertIn(expected_chinese, out)
+
+    def test_measure_draw_api(self):
+        """验证 measure_draw 客户端与模块级调用 POST /v1/draw/measure。"""
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        res = client.measure_draw("点击确认", font_size=20)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["fontSize"], 20)
+        self.assertGreater(res["width"], 0)
+        self.assertGreater(res["height"], 0)
+        req = self.mock_srv.requests[-1]
+        self.assertEqual((req["method"], req["path"]), ("POST", "/v1/draw/measure"))
+        self.assertEqual(req["body"], {"text": "点击确认", "fontSize": 20})
+
+        mod_res = dh.measure_draw(
+            "Hello",
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertTrue(mod_res["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["body"], {"text": "Hello"})
+
+    def test_screenshot_to_screen_roundtrip(self):
+        """验证 screenshot_to_screen 与 screen_to_screenshot 在多分辨率、偏移窗口、多屏负坐标与旧版响应下的换算往返。"""
+        cases = [
+            # (label, observe_result, screen_points)
+            (
+                "1080p_fullscreen",
+                {
+                    "display": {
+                        "physical": {"width": 1920, "height": 1080},
+                        "virtualScreen": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                        "screenshotMaxLongEdge": 1280,
+                        "screenshot": {
+                            "sourceRect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                            "width": 1280,
+                            "height": 720,
+                            "scaleX": 1280 / 1920,
+                            "scaleY": 720 / 1080,
+                            "scale": 1280 / 1920,
+                        },
+                    }
+                },
+                [(0, 0), (960, 540), (1920, 1080), (437, 819)],
+            ),
+            (
+                "2k_offset_window",
+                {
+                    "window": {"rect": {"x": 240, "y": 120, "width": 1600, "height": 900}},
+                    "display": {
+                        "physical": {"width": 2560, "height": 1440},
+                        "virtualScreen": {"x": 0, "y": 0, "width": 2560, "height": 1440},
+                        "screenshotMaxLongEdge": 1280,
+                        "screenshot": {
+                            "sourceRect": {"x": 240, "y": 120, "width": 1600, "height": 900},
+                            "width": 1280,
+                            "height": 720,
+                            "scaleX": 0.8,
+                            "scaleY": 0.8,
+                            "scale": 0.8,
+                        },
+                    },
+                },
+                [(240, 120), (1040, 570), (1840, 1020), (615, 433)],
+            ),
+            (
+                "multi_monitor_negative_coords",
+                {
+                    "display": {
+                        "physical": {"width": 2560, "height": 1440},
+                        "virtualScreen": {"x": -1920, "y": -100, "width": 4480, "height": 1540},
+                        "screenshotMaxLongEdge": 1280,
+                        "screenshot": {
+                            "sourceRect": {"x": -1920, "y": -100, "width": 1920, "height": 1080},
+                            "width": 1280,
+                            "height": 720,
+                            "scaleX": 1280 / 1920,
+                            "scaleY": 720 / 1080,
+                            "scale": 1280 / 1920,
+                        },
+                    }
+                },
+                [(-1920, -100), (-960, 440), (0, 980), (-1350, 215)],
+            ),
+            (
+                "small_window_no_downsample",
+                {
+                    "display": {
+                        "physical": {"width": 1920, "height": 1080},
+                        "virtualScreen": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+                        "screenshotMaxLongEdge": 1280,
+                        "screenshot": {
+                            "sourceRect": {"x": 300, "y": 200, "width": 800, "height": 600},
+                            "width": 800,
+                            "height": 600,
+                            "scaleX": 1.0,
+                            "scaleY": 1.0,
+                            "scale": 1.0,
+                        },
+                    }
+                },
+                [(300, 200), (700, 500), (1100, 800)],
+            ),
+            (
+                "non_exact_aspect_ratio",
+                {
+                    "display": {
+                        "physical": {"width": 1920, "height": 1040},
+                        "virtualScreen": {"x": 0, "y": 0, "width": 1920, "height": 1040},
+                        "screenshotMaxLongEdge": 1280,
+                        "screenshot": {
+                            "sourceRect": {"x": 0, "y": 0, "width": 1920, "height": 1040},
+                            "width": 1280,
+                            "height": 693,
+                            "scaleX": 1280 / 1920,
+                            "scaleY": 693 / 1040,
+                            "scale": 693 / 1040,
+                        },
+                    }
+                },
+                [(0, 0), (960, 520), (1920, 1040), (1234, 789)],
+            ),
+            (
+                "legacy_observe_without_display",
+                {
+                    "window": {"rect": {"x": 100, "y": 50, "width": 2560, "height": 1440}},
+                },
+                [(100, 50), (1380, 770), (2660, 1490)],
+            ),
+        ]
+
+        for label, obs, points in cases:
+            for sx, sy in points:
+                # 1. 屏幕 -> 截图（精确浮点）-> 屏幕：0px 误差精确往返
+                px, py = dh.screen_to_screenshot(sx, sy, obs)
+                back_x, back_y = dh.screenshot_to_screen(px, py, obs)
+                self.assertEqual(
+                    (back_x, back_y),
+                    (sx, sy),
+                    f"{label}: screen->shot->screen 往返不一致: ({sx},{sy}) -> ({px},{py}) -> ({back_x},{back_y})",
+                )
+
+                # 2. 截图整数像素 -> 屏幕 -> 截图整数像素：精确还原
+                ipx, ipy = int(round(px)), int(round(py))
+                s2x, s2y = dh.screenshot_to_screen(ipx, ipy, obs)
+                p2x, p2y = dh.screen_to_screenshot(s2x, s2y, obs)
+                self.assertEqual(
+                    (int(round(p2x)), int(round(p2y))),
+                    (ipx, ipy),
+                    f"{label}: shot->screen->shot 往返不一致: ({ipx},{ipy}) -> ({s2x},{s2y}) -> ({p2x},{p2y})",
+                )
+
+        # 显式验证一个手算锚点（2560x1440 偏移窗口，缩放 0.8，截图中心 (640, 360) -> (1040, 570)）
+        self.assertEqual(dh.screenshot_to_screen(640, 360, cases[1][1]), (1040, 570))
+
+        # 非法入参应明确报 ValueError
+        with self.assertRaises(ValueError):
+            dh.screenshot_to_screen(10, 20, {})
+        with self.assertRaises(ValueError):
+            dh.screenshot_to_screen(float("nan"), 20, cases[0][1])
+        with self.assertRaises(ValueError):
+            dh.screenshot_to_screen(10, 20, {"display": {"screenshot": {"sourceRect": {"x": 0, "y": 0, "width": 100, "height": 100}, "scaleX": 0, "scaleY": 1}}})
 
 
 if __name__ == "__main__":

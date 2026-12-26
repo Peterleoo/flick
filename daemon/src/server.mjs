@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { getDisplayInfo } from './capture.mjs';
 import { assertAllowedBindAddress, DAEMON_VERSION, rotateToken } from './config.mjs';
 import { CONTROLLER_HEADER_NAME, normalizeControllerName } from './indicator.mjs';
 import { verifyBearerToken } from './safety.mjs';
@@ -62,6 +63,7 @@ export function createDaemonServer({
   windowManager,
   drawManager = null,
   indicator = safety?.indicator ?? null,
+  native = null,
   startTimeMs = Date.now(),
 } = {}) {
   if (typeof token !== 'string' || !token) {
@@ -102,6 +104,10 @@ export function createDaemonServer({
         const busy = Boolean(safety?.isUserBusy?.().busy);
         const stopped = Boolean(safety?.isStopped?.());
         const stopReason = stopped ? (safety?.getStopReason?.() ?? null) : null;
+        const display =
+          typeof observer?.getDisplayInfo === 'function'
+            ? observer.getDisplayInfo()
+            : getDisplayInfo(native ?? safety?.native ?? null);
         sendJson(res, 200, {
           ok: true,
           version,
@@ -111,6 +117,7 @@ export function createDaemonServer({
           elevated: Boolean(elevated),
           pendingApprovals: safety?.pendingCount?.() ?? 0,
           uptimeSec: Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000)),
+          display,
         });
         return;
       }
@@ -271,6 +278,16 @@ export function createDaemonServer({
         const body = await readJsonBody(req);
         const controller = extractControllerHeader(req);
         const result = await drawManager.draw(body, { controller });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/draw/measure') {
+        if (!drawManager) {
+          throw new HttpError(501, '标注 overlay 未启用');
+        }
+        const body = await readJsonBody(req);
+        const result = await drawManager.measure(body);
         sendJson(res, result.statusCode, result.body);
         return;
       }
