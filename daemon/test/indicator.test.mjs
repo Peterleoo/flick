@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildTrayMenuItems,
   computeBannerPosition,
   computeBorderRects,
   computeControllerBadgeRect,
@@ -21,10 +22,14 @@ import {
   formatTrayTooltip,
   INDICATOR_COLORS,
   INDICATOR_STATES,
+  mapTrayIconEvent,
+  mapTrayMenuCommand,
   MAX_CONTROLLER_NAME_LENGTH,
   MAX_TRAY_TOOLTIP_LENGTH,
   normalizeControllerName,
   OVERLAY_EX_STYLE,
+  TRAY_EVENTS,
+  TRAY_MENU_CMD,
   truncateGoal,
   WS_EX,
 } from '../src/indicator.mjs';
@@ -337,14 +342,21 @@ test('纯逻辑：六状态视图模型、小圆环尺寸（直径36px）、控�
   assert.equal(approvalView.banner.visible, true);
   assert.equal(approvalView.banner.text, '待审批: 确认支付 · 按 Esc 急停');
 
-  // stopped：红框 + 红环，无浮窗，托盘红色
-  const stoppedView = computeIndicatorView('stopped', '', { controller: 'muse' });
-  assert.equal(stoppedView.border.visible, true);
+  // stopped：提示全隐（边框/圆环/名牌/浮窗全隐），仅保留托盘红点
+  const stoppedView = computeIndicatorView('stopped', '', {
+    controller: 'muse',
+    stopReason: 'tray_disable',
+  });
+  assert.equal(stoppedView.border.visible, false);
   assert.deepEqual(stoppedView.border.colorRgb, INDICATOR_COLORS.stopped);
-  assert.equal(stoppedView.cursorRing.visible, true);
+  assert.equal(stoppedView.cursorRing.visible, false);
   assert.deepEqual(stoppedView.cursorRing.colorRgb, INDICATOR_COLORS.stopped);
+  assert.equal(stoppedView.controllerBadge.visible, false);
   assert.equal(stoppedView.banner.visible, false);
+  assert.equal(stoppedView.tray.visible, true);
+  assert.equal(stoppedView.tray.tone, 'stopped');
   assert.deepEqual(stoppedView.tray.colorRgb, INDICATOR_COLORS.stopped);
+  assert.equal(stoppedView.tray.tooltip, 'Flick - 急停（托盘禁用）');
 
   assert.throws(() => computeIndicatorView('unknown_state'), RangeError);
 
@@ -1070,14 +1082,19 @@ test('端到端 HTTP 接线：退让期间 act 返回 busy 不闪烁、停手不
     assert.equal(indicator.getState().view.controllerBadge.text, 'muse');
     timers.fireLatest();
 
-    // 13. Esc 急停 -> stopped（红框+红环，不被 Esc 按键误触发 yielding），resume -> idle
+    // 13. Esc 急停 -> stopped（提示全隐、托盘红点，不被 Esc 按键误触发 yielding），resume -> idle
     escPressed = true;
     lastInput = tick; // Esc 本身也会刷新 GetLastInputInfo
     assert.equal(safety.checkEmergencyStop(), true);
     assert.equal(indicator.getState().state, 'stopped');
     assert.equal(indicator.pollUserInputNow(), false, 'stopped 状态不得被 Esc 按键自身退让隐藏');
-    assert.equal(indicator.getState().view.border.visible, true);
-    assert.equal(indicator.getState().view.cursorRing.visible, true);
+    assert.equal(indicator.getState().view.border.visible, false);
+    assert.equal(indicator.getState().view.cursorRing.visible, false);
+    assert.equal(indicator.getState().view.controllerBadge.visible, false);
+    assert.equal(indicator.getState().view.banner.visible, false);
+    assert.equal(indicator.getState().view.tray.visible, true);
+    assert.equal(indicator.getState().view.tray.tone, 'stopped');
+    assert.deepEqual(indicator.getState().view.tray.colorRgb, INDICATOR_COLORS.stopped);
 
     const resumeRes = await fetch(`${baseUrl}/v1/resume`, {
       method: 'POST',
@@ -1153,5 +1170,127 @@ test('Win32 调用失败只记日志绝不抛错（含全失败 stub 与非 win3
       indicator.dispose();
     });
     assert.ok(nonWinWarns.length > 0);
+  }
+});
+
+test('托盘右键菜单与左键双击动作映射：查看状态、一键禁用（提示全隐+红点）与启用恢复', () => {
+  // 1. 纯函数：菜单项构建与命令映射
+  const idleItems = buildTrayMenuItems('idle');
+  assert.equal(idleItems.length, 3);
+  assert.equal(idleItems[0].id, TRAY_MENU_CMD.STATUS);
+  assert.equal(idleItems[0].enabled, false);
+  assert.match(idleItems[0].label, /空闲/);
+  assert.equal(idleItems[1].type, 'separator');
+  assert.equal(idleItems[2].id, TRAY_MENU_CMD.DISABLE);
+  assert.equal(idleItems[2].enabled, true);
+
+  const stoppedItems = buildTrayMenuItems('stopped', { stopReason: 'tray_disable' });
+  assert.equal(stoppedItems[0].id, TRAY_MENU_CMD.STATUS);
+  assert.equal(stoppedItems[0].enabled, false);
+  assert.match(stoppedItems[0].label, /已禁用.*托盘禁用/);
+  assert.equal(stoppedItems[2].id, TRAY_MENU_CMD.ENABLE);
+  assert.equal(stoppedItems[2].enabled, true);
+
+  assert.equal(mapTrayMenuCommand(TRAY_MENU_CMD.DISABLE), 'disable');
+  assert.equal(mapTrayMenuCommand(TRAY_MENU_CMD.ENABLE), 'enable');
+  assert.equal(mapTrayMenuCommand(TRAY_MENU_CMD.STATUS), 'status');
+  assert.equal(mapTrayMenuCommand(0), null);
+  assert.equal(mapTrayMenuCommand(9999), null);
+
+  assert.equal(mapTrayIconEvent(TRAY_EVENTS.RBUTTONUP, { isStopped: false }), 'open_menu');
+  assert.equal(mapTrayIconEvent(TRAY_EVENTS.CONTEXTMENU, { isStopped: true }), 'open_menu');
+  assert.equal(mapTrayIconEvent(TRAY_EVENTS.LBUTTONDBLCLK, { isStopped: false }), 'disable');
+  assert.equal(mapTrayIconEvent(TRAY_EVENTS.LBUTTONDBLCLK, { isStopped: true }), 'enable');
+  assert.equal(mapTrayIconEvent(0x0200, { isStopped: false }), null);
+
+  // tooltip 包含停法原因且无原因时保持兼容文案
+  assert.equal(formatTrayTooltip('stopped'), 'Flick - 急停');
+  assert.equal(
+    formatTrayTooltip('stopped', '', { stopReason: 'tray_disable' }),
+    'Flick - 急停（托盘禁用）'
+  );
+  assert.equal(
+    formatTrayTooltip('stopped', '', { stopReason: 'hotkey_emergency_stop' }),
+    'Flick - 急停（Ctrl+Alt+Esc）'
+  );
+
+  // 2. 与 SafetyManager 接线：右键菜单禁用 -> 提示全隐+红点；右键启用 -> 恢复；左键双击切换
+  let nextMenuCmd = TRAY_MENU_CMD.DISABLE;
+  let capturedTrayOnEvent = null;
+  const shownMenus = [];
+  const { native: baseNative, calls } = createNativeIndicatorStub();
+  const native = {
+    ...baseNative,
+    createTrayIcon(opts) {
+      capturedTrayOnEvent = opts.onEvent;
+      return baseNative.createTrayIcon(opts);
+    },
+    showTrayMenu(handle, items) {
+      shownMenus.push(items);
+      return nextMenuCmd;
+    },
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+  });
+  const safety = new SafetyManager({ native, indicator });
+
+  try {
+    assert.equal(typeof capturedTrayOnEvent, 'function');
+
+    // 先进入 acting 显示边框/圆环/名牌
+    indicator.setState('acting', '操作中', { controller: 'muse' });
+    assert.equal(indicator.getState().view.border.visible, true);
+    assert.equal(indicator.getState().view.cursorRing.visible, true);
+    assert.equal(indicator.getState().view.controllerBadge.visible, true);
+
+    // 模拟右键菜单选择「禁用」
+    const hidesBefore = calls.filter((c) => c.op === 'hideOverlayWindow').length;
+    nextMenuCmd = TRAY_MENU_CMD.DISABLE;
+    capturedTrayOnEvent({ mouseMsg: TRAY_EVENTS.RBUTTONUP });
+
+    assert.equal(shownMenus.length, 1);
+    assert.equal(shownMenus[0][2].id, TRAY_MENU_CMD.DISABLE);
+    assert.equal(safety.isStopped(), true);
+    assert.equal(safety.getStopReason(), 'tray_disable');
+    assert.equal(indicator.getState().state, 'stopped');
+    assert.equal(indicator.getState().view.border.visible, false);
+    assert.equal(indicator.getState().view.cursorRing.visible, false);
+    assert.equal(indicator.getState().view.controllerBadge.visible, false);
+    assert.equal(indicator.getState().view.banner.visible, false);
+    assert.equal(indicator.getState().view.tray.tone, 'stopped');
+    assert.deepEqual(indicator.getState().view.tray.colorRgb, INDICATOR_COLORS.stopped);
+    assert.equal(indicator.getState().view.tray.tooltip, 'Flick - 急停（托盘禁用）');
+    assert.ok(calls.filter((c) => c.op === 'hideOverlayWindow').length >= hidesBefore + 6);
+
+    // 模拟右键菜单选择「启用」
+    nextMenuCmd = TRAY_MENU_CMD.ENABLE;
+    capturedTrayOnEvent({ mouseMsg: TRAY_EVENTS.RBUTTONUP });
+
+    assert.equal(shownMenus.length, 2);
+    assert.equal(shownMenus[1][2].id, TRAY_MENU_CMD.ENABLE);
+    assert.equal(safety.isStopped(), false);
+    assert.equal(safety.getStopReason(), null);
+    assert.equal(indicator.getState().state, 'idle');
+    assert.deepEqual(indicator.getState().view.tray.colorRgb, INDICATOR_COLORS.idle);
+    assert.equal(indicator.getState().view.tray.tooltip, 'Flick - 空闲');
+
+    // 模拟左键双击直接切换禁用 / 启用
+    capturedTrayOnEvent({ mouseMsg: TRAY_EVENTS.LBUTTONDBLCLK });
+    assert.equal(safety.isStopped(), true);
+    assert.equal(safety.getStopReason(), 'tray_disable');
+    assert.equal(indicator.getState().state, 'stopped');
+
+    capturedTrayOnEvent({ mouseMsg: TRAY_EVENTS.LBUTTONDBLCLK });
+    assert.equal(safety.isStopped(), false);
+    assert.equal(safety.getStopReason(), null);
+    assert.equal(indicator.getState().state, 'idle');
+  } finally {
+    indicator.dispose();
   }
 });

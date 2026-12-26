@@ -4,6 +4,7 @@ import {
   buildDrawPixelsBGRA,
   computeDrawBounds,
   createDrawManager,
+  DEFAULT_DRAW_ALPHA,
   DEFAULT_DRAW_COLOR_RGB,
   DEFAULT_DRAW_TTL_MS,
   DrawValidationError,
@@ -282,6 +283,305 @@ test('纯逻辑：各图形像素非空（text/rect/circle/ellipse/arrow/line）
     if (redBuf[off + 3] > 0 && redBuf[off + 2] > redBuf[off]) redDominant++;
   }
   assert.ok(redDominant > 50, '自定义红色 rect 应以 R 通道为主');
+});
+
+function readPixelBGRA(bgra, width, x, y) {
+  const off = (y * width + x) * 4;
+  return {
+    b: bgra[off],
+    g: bgra[off + 1],
+    r: bgra[off + 2],
+    a: bgra[off + 3],
+  };
+}
+
+function assertPremulColor(px, rgb, alpha, label) {
+  assert.equal(px.a, alpha, `${label}: alpha 应为 ${alpha}，实际 ${px.a}`);
+  const expR = Math.min(alpha, Math.round((rgb[0] * alpha) / 255));
+  const expG = Math.min(alpha, Math.round((rgb[1] * alpha) / 255));
+  const expB = Math.min(alpha, Math.round((rgb[2] * alpha) / 255));
+  assert.ok(
+    Math.abs(px.r - expR) <= 1 && Math.abs(px.g - expG) <= 1 && Math.abs(px.b - expB) <= 1,
+    `${label}: 预期预乘 RGB≈(${expR},${expG},${expB})，实际 (${px.r},${px.g},${px.b})`
+  );
+}
+
+test('fill 填充：填充像素实心、仅填充无描边、填充+描边（rect / circle / ellipse）', () => {
+  const greenHex = '#22c55e';
+  const greenRgb = [34, 197, 94];
+  const redHex = '#ef4444';
+  const redRgb = [239, 68, 68];
+
+  // 1. 仅填充无描边 + 填充像素实心（rect / circle / ellipse）
+  const fillOnlyCases = [
+    {
+      label: 'rect',
+      shape: { type: 'rect', x: 100, y: 100, width: 60, height: 40, fill: greenHex },
+      interiorPoints: [
+        [100, 100],
+        [130, 120],
+        [159, 139],
+      ],
+      outsidePoints: [
+        [99, 120],
+        [160, 120],
+        [130, 99],
+        [130, 140],
+      ],
+      hollowShape: { type: 'rect', x: 100, y: 100, width: 60, height: 40, color: greenHex },
+    },
+    {
+      label: 'circle',
+      shape: { type: 'circle', cx: 200, cy: 200, r: 24, fill: greenHex },
+      interiorPoints: [
+        [200, 200],
+        [208, 200],
+        [200, 210],
+        [190, 192],
+      ],
+      outsidePoints: [
+        [225, 200],
+        [174, 200],
+        [200, 225],
+        [200, 174],
+      ],
+      hollowShape: { type: 'circle', cx: 200, cy: 200, r: 24, color: greenHex },
+    },
+    {
+      label: 'ellipse',
+      shape: { type: 'ellipse', cx: 300, cy: 200, rx: 40, ry: 20, fill: greenHex },
+      interiorPoints: [
+        [300, 200],
+        [320, 200],
+        [300, 210],
+        [280, 195],
+      ],
+      outsidePoints: [
+        [341, 200],
+        [258, 200],
+        [300, 221],
+        [300, 178],
+      ],
+      hollowShape: { type: 'ellipse', cx: 300, cy: 200, rx: 40, ry: 20, color: greenHex },
+    },
+  ];
+
+  for (const tc of fillOnlyCases) {
+    const normalized = normalizeDrawShape(tc.shape, 0);
+    assert.deepEqual(normalized.fillRgb, greenRgb, `${tc.label} 应记录 fillRgb`);
+    assert.equal(normalized.fillAlpha, DEFAULT_DRAW_ALPHA);
+    assert.equal(normalized.strokeRgb, null, `${tc.label} 仅传 fill 时应无描边`);
+    assert.equal(normalized.strokeAlpha, 0);
+
+    const bounds = computeDrawBounds([normalized]);
+    const bgra = buildDrawPixelsBGRA({ bounds, shapes: [normalized] });
+    const { count: solidCount } = countNonEmptyPixels(bgra, bounds.width, bounds.height);
+
+    // 内部每个采样点必须是实心填充像素
+    for (const [sx, sy] of tc.interiorPoints) {
+      const px = readPixelBGRA(bgra, bounds.width, sx - bounds.x, sy - bounds.y);
+      assertPremulColor(px, greenRgb, DEFAULT_DRAW_ALPHA, `${tc.label} interior(${sx},${sy})`);
+    }
+
+    // 图形外缘紧邻像素必须全透明（证明无描边溢出）
+    for (const [sx, sy] of tc.outsidePoints) {
+      const px = readPixelBGRA(bgra, bounds.width, sx - bounds.x, sy - bounds.y);
+      assert.equal(px.a, 0, `${tc.label} 仅填充无描边时外部点(${sx},${sy})应透明，实际 a=${px.a}`);
+    }
+
+    // 与同尺寸空心描边图形对比：实心填充中心非空且总像素远大于空心描边
+    const hollow = normalizeDrawShape(tc.hollowShape, 0);
+    const hollowBounds = computeDrawBounds([hollow]);
+    const hollowBuf = buildDrawPixelsBGRA({ bounds: hollowBounds, shapes: [hollow] });
+    const [cx, cy] = tc.interiorPoints[0];
+    if (tc.label !== 'rect') {
+      assert.equal(
+        readPixelBGRA(hollowBuf, hollowBounds.width, cx - hollowBounds.x, cy - hollowBounds.y).a,
+        0,
+        `${tc.label} 空心描边中心应透明`
+      );
+    } else {
+      assert.equal(
+        readPixelBGRA(hollowBuf, hollowBounds.width, 130 - hollowBounds.x, 120 - hollowBounds.y).a,
+        0,
+        'rect 空心描边中心应透明'
+      );
+    }
+    const { count: hollowCount } = countNonEmptyPixels(
+      hollowBuf,
+      hollowBounds.width,
+      hollowBounds.height
+    );
+    assert.ok(
+      solidCount > hollowCount * 2,
+      `${tc.label} 实心像素(${solidCount})应显著多于空心描边(${hollowCount})`
+    );
+  }
+
+  // 半透明实心填充（rgba）
+  const semiRect = normalizeDrawShape(
+    { type: 'rect', x: 20, y: 20, width: 40, height: 30, fill: 'rgba(239, 68, 68, 0.5)' },
+    0
+  );
+  const semiBounds = computeDrawBounds([semiRect]);
+  const semiBuf = buildDrawPixelsBGRA({ bounds: semiBounds, shapes: [semiRect] });
+  countNonEmptyPixels(semiBuf, semiBounds.width, semiBounds.height);
+  const semiCenter = readPixelBGRA(
+    semiBuf,
+    semiBounds.width,
+    40 - semiBounds.x,
+    35 - semiBounds.y
+  );
+  assertPremulColor(semiCenter, redRgb, 128, '半透明 rect 中心像素');
+
+  // 2. 填充 + 描边（stroke 与兼容 color）
+  const fillAndStrokeCases = [
+    {
+      label: 'rect(fill+stroke)',
+      shape: {
+        type: 'rect',
+        x: 100,
+        y: 100,
+        width: 60,
+        height: 40,
+        fill: greenHex,
+        stroke: redHex,
+        strokeWidth: 4,
+      },
+      centerPoint: [130, 120],
+      borderPoints: [
+        [99, 120], // 左边外侧描边
+        [160, 120], // 右边外侧描边
+        [130, 99], // 顶边外侧描边
+        [130, 140], // 底边外侧描边
+      ],
+    },
+    {
+      label: 'circle(fill+color兼容)',
+      shape: {
+        type: 'circle',
+        cx: 200,
+        cy: 200,
+        r: 26,
+        fill: greenHex,
+        color: redHex,
+        strokeWidth: 4,
+      },
+      centerPoint: [200, 200],
+      borderPoints: [
+        [226, 200],
+        [174, 200],
+        [200, 226],
+        [200, 174],
+      ],
+    },
+    {
+      label: 'ellipse(fill+stroke)',
+      shape: {
+        type: 'ellipse',
+        cx: 300,
+        cy: 200,
+        rx: 40,
+        ry: 24,
+        fill: greenHex,
+        stroke: redHex,
+        strokeWidth: 4,
+      },
+      centerPoint: [300, 200],
+      borderPoints: [
+        [340, 200],
+        [260, 200],
+        [300, 224],
+        [300, 176],
+      ],
+    },
+  ];
+
+  for (const tc of fillAndStrokeCases) {
+    const normalized = normalizeDrawShape(tc.shape, 0);
+    assert.deepEqual(normalized.fillRgb, greenRgb);
+    assert.deepEqual(normalized.strokeRgb, redRgb);
+
+    const bounds = computeDrawBounds([normalized]);
+    const bgra = buildDrawPixelsBGRA({ bounds, shapes: [normalized] });
+    countNonEmptyPixels(bgra, bounds.width, bounds.height);
+
+    // 中心为纯绿色填充
+    const [cx, cy] = tc.centerPoint;
+    const centerPx = readPixelBGRA(bgra, bounds.width, cx - bounds.x, cy - bounds.y);
+    assertPremulColor(centerPx, greenRgb, DEFAULT_DRAW_ALPHA, `${tc.label} 中心应为绿色填充`);
+
+    // 边缘处为红色描边（R 通道明显占优）
+    for (const [bx, by] of tc.borderPoints) {
+      const borderPx = readPixelBGRA(bgra, bounds.width, bx - bounds.x, by - bounds.y);
+      assert.ok(
+        borderPx.a > 150 && borderPx.r > borderPx.g && borderPx.r > borderPx.b,
+        `${tc.label} 边缘点(${bx},${by})应为红色描边，实际 rgba=(${borderPx.r},${borderPx.g},${borderPx.b},${borderPx.a})`
+      );
+    }
+  }
+
+  // 3. stroke 优先于 color、组级 fill/stroke 继承与 stroke:"none" 禁用描边
+  const strokeWins = normalizeDrawShape(
+    {
+      type: 'rect',
+      x: 10,
+      y: 10,
+      width: 40,
+      height: 40,
+      fill: greenHex,
+      stroke: '#000000',
+      color: redHex,
+    },
+    0
+  );
+  assert.deepEqual(strokeWins.strokeRgb, [0, 0, 0]);
+  assert.deepEqual(strokeWins.fillRgb, greenRgb);
+
+  // 仅组级 fill：图形自动实心填充且无描边
+  const groupFillOnly = validateDrawRequest({
+    fill: greenHex,
+    shapes: [{ type: 'rect', x: 10, y: 10, width: 30, height: 30 }],
+  });
+  assert.deepEqual(groupFillOnly.shapes[0].fillRgb, greenRgb);
+  assert.equal(groupFillOnly.shapes[0].strokeRgb, null);
+
+  // 组级 fill + stroke 同时生效；单图形传 stroke:"none" 可取消描边
+  const groupFillAndStroke = validateDrawRequest({
+    fill: greenHex,
+    stroke: redHex,
+    shapes: [
+      { type: 'circle', cx: 50, cy: 50, r: 20 },
+      { type: 'ellipse', cx: 120, cy: 50, rx: 30, ry: 15, stroke: 'none' },
+    ],
+  });
+  assert.deepEqual(groupFillAndStroke.shapes[0].fillRgb, greenRgb);
+  assert.deepEqual(groupFillAndStroke.shapes[0].strokeRgb, redRgb);
+  assert.deepEqual(groupFillAndStroke.shapes[1].fillRgb, greenRgb);
+  assert.equal(groupFillAndStroke.shapes[1].strokeRgb, null);
+
+  // 非法 fill / stroke 或无填充又显式禁描边均报错
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        shapes: [{ type: 'rect', x: 0, y: 0, width: 20, height: 20, fill: 'not-a-color' }],
+      }),
+    DrawValidationError
+  );
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        shapes: [{ type: 'rect', x: 0, y: 0, width: 20, height: 20, stroke: 'not-a-color' }],
+      }),
+    DrawValidationError
+  );
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        shapes: [{ type: 'rect', x: 0, y: 0, width: 20, height: 20, stroke: 'none' }],
+      }),
+    DrawValidationError
+  );
 });
 
 test('参数校验与日志摘要：TTL 默认 5000 上限 60000，日志只记类型/坐标/文字长度不记原文', () => {

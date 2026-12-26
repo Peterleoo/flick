@@ -567,12 +567,14 @@ export function createActRunner({
 
       // 急停状态下拒绝执行
       if (safety.checkEmergencyStop()) {
+        const stopReason = safety.getStopReason?.() ?? null;
         return {
           statusCode: 409,
           body: {
             ok: false,
             stopped: true,
-            error: 'daemon 处于急停状态，请先调用 /v1/resume 恢复',
+            ...(stopReason ? { stopReason } : {}),
+            error: 'daemon 处于急停状态，请先通过托盘启用或调用 /v1/resume 恢复',
           },
         };
       }

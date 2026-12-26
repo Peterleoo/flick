@@ -283,7 +283,7 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_draw',
     description:
-      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height)、circle/ellipse(cx,cy,rx,ry)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)，颜色/粗细可调默认蓝色；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时自动清除全部标注。审计日志只记图形类型/坐标/文字长度，不记原文。',
+      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height,fill?,stroke?)、circle/ellipse(cx,cy,rx,ry,fill?,stroke?)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)；rect/circle/ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独（仅 fill 时无描边）或同时指定，默认蓝色描边；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时自动清除全部标注。审计日志只记图形类型/坐标/文字长度，不记原文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -304,7 +304,15 @@ export const TOOLS = Object.freeze([
         },
         color: {
           type: 'string',
-          description: '整组默认颜色（如 "#2563eb"、"red"，默认蓝色）。仅 op="draw" 时有效。',
+          description: '整组默认颜色（如 "#2563eb"、"red"，默认蓝色；对 rect/circle/ellipse 兼容作描边色）。仅 op="draw" 时有效。',
+        },
+        stroke: {
+          type: 'string',
+          description: '整组默认描边颜色（如 "#2563eb"、"red"、"none"，优先于 color）。仅 op="draw" 时有效。',
+        },
+        fill: {
+          type: 'string',
+          description: '整组默认实心填充颜色（仅对 rect/circle/ellipse 生效，如 "#2563eb"、"rgba(37,99,235,0.4)"、"none"）。仅 op="draw" 时有效。',
         },
         strokeWidth: {
           type: 'number',
@@ -340,7 +348,9 @@ export const TOOLS = Object.freeze([
               y1: { type: 'number', description: 'arrow/line 起点屏幕 Y 坐标。' },
               x2: { type: 'number', description: 'arrow/line 终点屏幕 X 坐标。' },
               y2: { type: 'number', description: 'arrow/line 终点屏幕 Y 坐标。' },
-              color: { type: 'string', description: '图形颜色（覆盖组默认色，默认蓝色）。' },
+              color: { type: 'string', description: '图形颜色（覆盖组默认色；对 rect/circle/ellipse 兼容作描边色，默认蓝色）。' },
+              stroke: { type: 'string', description: '描边颜色（控制描边，优先于 color；传 "none" 可禁用描边）。' },
+              fill: { type: 'string', description: '实心填充颜色（仅 rect/circle/ellipse 支持；仅传 fill 时无描边，可与 stroke/color 同时使用）。' },
               strokeWidth: { type: 'number', description: '线条粗细（像素，覆盖组默认粗细）。' },
             },
             required: ['type'],
@@ -833,6 +843,8 @@ export function createMcpHandler({
       if (args.id !== undefined) body.id = args.id;
       if (args.ttlMs !== undefined) body.ttlMs = args.ttlMs;
       if (args.color !== undefined) body.color = args.color;
+      if (args.stroke !== undefined) body.stroke = args.stroke;
+      if (args.fill !== undefined) body.fill = args.fill;
       if (args.strokeWidth !== undefined) body.strokeWidth = args.strokeWidth;
 
       const resp = await callDaemon('POST', '/v1/draw', body);

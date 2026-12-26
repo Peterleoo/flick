@@ -11,8 +11,25 @@ export const RISK_LEVELS = Object.freeze({
   high: 2,
 });
 
-// 虚拟键码：Esc
+// 虚拟键码：Esc 及 Ctrl+Alt+Esc 全局急停热键常量
 export const VK_ESCAPE = 0x1b;
+export const HOTKEY_MOD = Object.freeze({
+  ALT: 0x0001,
+  CONTROL: 0x0002,
+  SHIFT: 0x0004,
+  WIN: 0x0008,
+  NOREPEAT: 0x4000,
+});
+export const EMERGENCY_STOP_HOTKEY_ID = 1;
+export const EMERGENCY_STOP_HOTKEY_MODIFIERS =
+  HOTKEY_MOD.CONTROL | HOTKEY_MOD.ALT | HOTKEY_MOD.NOREPEAT;
+export const EMERGENCY_STOP_HOTKEY_VK = VK_ESCAPE;
+export const STOP_REASONS = Object.freeze({
+  ESC: 'esc_emergency_stop',
+  HOTKEY: 'hotkey_emergency_stop',
+  TRAY: 'tray_disable',
+  API: 'api_stop',
+});
 
 // 审批绑定默认有效期（120 秒）与焦点控件矩形容差（4px）
 export const DEFAULT_APPROVAL_TTL_MS = 120_000;
@@ -442,6 +459,7 @@ export class SafetyManager {
     observer = null,
     logFile = null,
     logSink = null,
+    logger = console,
     indicator = null,
     drawManager = null,
     syntheticGraceMs = 400,
@@ -453,6 +471,7 @@ export class SafetyManager {
     this.observer = observer;
     this.logFile = logFile;
     this.logSink = logSink;
+    this.logger = logger;
     this.indicator = indicator;
     this.drawManager = drawManager;
     this.syntheticGraceMs = syntheticGraceMs;
@@ -464,9 +483,12 @@ export class SafetyManager {
     this.nowFn = nowFn;
 
     this.stopped = false;
+    this.stopReason = null;
     this.pendingApprovals = new Map();
     this.activeBatchAbort = null;
     this.escTimer = null;
+    this.hotkeyRegistered = false;
+    this.hotkeyId = null;
 
     // 合成输入宽限追踪（采用 uint32 tick 避免系统校时干扰）
     this.lastSyntheticStartTick = null;
@@ -474,6 +496,29 @@ export class SafetyManager {
 
     // 复用 isUserBusy 注入被控提示层，实现用户输入即时退让（含合成输入宽限）
     this.indicator?.setUserBusyChecker?.(() => this.isUserBusy());
+    // 接线托盘状态原因查询与一键禁用/启用动作
+    this.indicator?.setStopReasonGetter?.(() => this.getStopReason());
+    this.indicator?.setTrayActionHandler?.((action) => {
+      if (action === 'disable') {
+        return this.stop({ clear: true, reason: STOP_REASONS.TRAY });
+      }
+      if (action === 'enable') {
+        return this.resume({ reason: 'tray_enable' });
+      }
+      return null;
+    });
+  }
+
+  _logWarn(msg) {
+    try {
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(`[safety] ${msg}`);
+      } else if (this.logger && typeof this.logger.error === 'function') {
+        this.logger.error(`[safety] ${msg}`);
+      }
+    } catch {
+      // 日志异常不得影响主流程
+    }
   }
 
   setObserver(observer) {
@@ -486,6 +531,14 @@ export class SafetyManager {
 
   isStopped() {
     return this.stopped;
+  }
+
+  getStopReason() {
+    return this.stopped ? this.stopReason : null;
+  }
+
+  isEmergencyHotKeyRegistered() {
+    return this.hotkeyRegistered;
   }
 
   pendingCount() {
@@ -557,10 +610,102 @@ export class SafetyManager {
   }
 
   /**
-   * 检查物理 Esc 急停。按下或自上次检查后曾短按则立即中止当前批、取消挂起审批、置 stopped。
+   * 注册 Ctrl+Alt+Esc 全局急停热键（RegisterHotKey）。
+   * 失败时只记日志绝不抛错、不拖垮 daemon，Esc 单键与 /v1/stop 仍正常工作。
+   */
+  registerEmergencyHotKey({
+    id = EMERGENCY_STOP_HOTKEY_ID,
+    modifiers = EMERGENCY_STOP_HOTKEY_MODIFIERS,
+    vk = EMERGENCY_STOP_HOTKEY_VK,
+  } = {}) {
+    if (this.hotkeyRegistered) {
+      return { ok: true, id: this.hotkeyId, alreadyRegistered: true };
+    }
+    if (!this.native || typeof this.native.registerHotKey !== 'function') {
+      const msg = 'native.registerHotKey 不可用';
+      this._logWarn(`全局急停热键 Ctrl+Alt+Esc 注册失败（继续运行）: ${msg}`);
+      this.logAction({
+        tool: 'hotkey',
+        hotkey: 'Ctrl+Alt+Esc',
+        result: 'register_failed',
+        reason: msg,
+      });
+      return { ok: false, id, error: msg };
+    }
+    try {
+      const res = this.native.registerHotKey({
+        id,
+        modifiers,
+        vk,
+        onTrigger: () => {
+          this.stop({ clear: true, reason: STOP_REASONS.HOTKEY });
+        },
+      });
+      if (res === false || (res && typeof res === 'object' && res.ok === false)) {
+        const reason =
+          (res && typeof res === 'object' && res.error) || 'RegisterHotKey 返回 false';
+        this._logWarn(`全局急停热键 Ctrl+Alt+Esc 注册失败（继续运行）: ${reason}`);
+        this.logAction({
+          tool: 'hotkey',
+          hotkey: 'Ctrl+Alt+Esc',
+          result: 'register_failed',
+          reason: String(reason),
+        });
+        return { ok: false, id, error: String(reason) };
+      }
+      this.hotkeyRegistered = true;
+      this.hotkeyId = id;
+      this.logAction({
+        tool: 'hotkey',
+        hotkey: 'Ctrl+Alt+Esc',
+        result: 'registered',
+      });
+      return { ok: true, id };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this._logWarn(`全局急停热键 Ctrl+Alt+Esc 注册失败（继续运行）: ${msg}`);
+      this.logAction({
+        tool: 'hotkey',
+        hotkey: 'Ctrl+Alt+Esc',
+        result: 'register_failed',
+        reason: msg,
+      });
+      return { ok: false, id, error: msg };
+    }
+  }
+
+  /**
+   * 注销已注册的全局急停热键（幂等、异常只记日志不抛错）。
+   */
+  unregisterEmergencyHotKey() {
+    if (!this.hotkeyRegistered) return false;
+    const id = this.hotkeyId;
+    this.hotkeyRegistered = false;
+    this.hotkeyId = null;
+    try {
+      this.native?.unregisterHotKey?.(id);
+    } catch (err) {
+      this._logWarn(
+        `注销全局急停热键失败: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return true;
+  }
+
+  /**
+   * 检查物理 Esc 急停（若已注册热键先排空一次消息队列以便 Ctrl+Alt+Esc 优先归因）。
+   * 按下或自上次检查后曾短按则立即中止当前批、取消挂起审批、置 stopped。
    */
   checkEmergencyStop() {
     if (this.stopped) return true;
+    if (this.hotkeyRegistered && this.native && typeof this.native.pumpMessages === 'function') {
+      try {
+        this.native.pumpMessages();
+      } catch {
+        // 忽略单次消息泵异常，继续检查物理 Esc
+      }
+      if (this.stopped) return true;
+    }
     const escTriggered =
       this.native && typeof this.native.wasKeyPressed === 'function'
         ? this.native.wasKeyPressed(VK_ESCAPE)
@@ -568,19 +713,22 @@ export class SafetyManager {
           ? this.native.isKeyDown(VK_ESCAPE)
           : false;
     if (escTriggered) {
-      this.stop({ clear: true, reason: 'esc_emergency_stop' });
+      this.stop({ clear: true, reason: STOP_REASONS.ESC });
       return true;
     }
     return false;
   }
 
   /**
-   * 启动后台 Esc 轮询。
+   * 启动后台 Esc 轮询（同时排空 Win32 消息队列，确保热键与托盘交互低延迟响应）。
    */
   startEscPolling(intervalMs = 50) {
     if (this.escTimer) return;
     this.escTimer = setInterval(() => {
       try {
+        if (this.native && typeof this.native.pumpMessages === 'function') {
+          this.native.pumpMessages();
+        }
         this.checkEmergencyStop();
       } catch {
         // 忽略单次轮询异常
@@ -614,13 +762,16 @@ export class SafetyManager {
   }
 
   /**
-   * 急停：中止当前执行、取消挂起审批、置 stopped。
+   * 急停：中止当前执行、取消挂起审批、置 stopped 并记录 stopReason。
    */
-  stop({ clear = true, reason = 'api_stop' } = {}) {
+  stop({ clear = true, reason = STOP_REASONS.API } = {}) {
+    const normalizedReason =
+      typeof reason === 'string' && reason.trim() ? reason.trim() : STOP_REASONS.API;
     this.stopped = true;
+    this.stopReason = normalizedReason;
     if (this.activeBatchAbort) {
       try {
-        this.activeBatchAbort.abort(new Error(reason));
+        this.activeBatchAbort.abort(new Error(normalizedReason));
       } catch {
         // ignore
       }
@@ -633,22 +784,24 @@ export class SafetyManager {
     this.logAction({
       tool: 'stop',
       result: 'stopped',
-      reason,
+      reason: normalizedReason,
       clearedPending: cleared,
     });
-    this.drawManager?.clear?.({ reason });
+    this.drawManager?.clear?.({ reason: normalizedReason });
     this.indicator?.setState('stopped');
-    return { stopped: true, clearedPending: cleared };
+    return { stopped: true, stopReason: normalizedReason, clearedPending: cleared };
   }
 
   /**
-   * 恢复运行（解除 stopped 状态）。
+   * 恢复运行（解除 stopped 状态并清空 stopReason）。
    */
-  resume() {
+  resume({ reason = 'api_resume' } = {}) {
     this.stopped = false;
+    this.stopReason = null;
     this.logAction({
       tool: 'resume',
       result: 'resumed',
+      reason,
     });
     this.indicator?.setState('idle');
     return { stopped: false };

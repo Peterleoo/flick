@@ -31,10 +31,11 @@ agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|
 
 Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全鼠标穿透、不抢焦点、不进任务栏、不修改系统光标；Win32 绘制异常只记日志不阻塞主流程）：
 
-- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲/空闲保持/退让绿 / 执行蓝 / 待审批橙 / 急停红）。
+- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲/空闲保持/退让绿 / 执行蓝 / 待审批橙 / 急停红）；支持**右键菜单**（顶部只读显示当前状态 +「禁用 Flick（急停）」/「启用 Flick（恢复）」一键切换）与**左键双击**直接切换禁用/启用。
 - **屏幕四周常显彩色边框 + 光标旁小圆环（带四角星芒图标）**：
   - 小圆环直径 **36px**（半径 18px，透明底预乘 BGRA），环内居中绘制清晰的白色四角星芒小图标，完全鼠标穿透不挡操作；圆环中心位于光标右方（偏移 = 环半径 + 14px）与光标不重叠，40ms 轮询跟随（仅位置变化时轻量 `SetWindowPos` 移动），贴近屏幕右边缘时自动翻到光标左侧避免出屏；
-  - 状态配色：`acting`（执行蓝）、`idle-keep`（空闲浅蓝）、`approval`（审批橙，同时在右下角避开任务栏显示审批浮窗 `待审批: <goal> · 按 Esc 急停`）、`stopped`（急停红，无浮窗，保持至 `/v1/resume` 恢复）；
+  - 状态配色：`acting`（执行蓝）、`idle-keep`（空闲浅蓝）、`approval`（审批橙，同时在右下角避开任务栏显示审批浮窗 `待审批: <goal> · 按 Esc 急停`）；
+  - `stopped`（禁用/急停）：**屏幕提示全隐**（四周框、圆环、名牌、浮窗与屏幕标注全部隐藏），仅保留系统托盘**红点**与急停 tooltip，直至托盘启用或 `/v1/resume` 恢复；
   - `idle`（空闲）：仅托盘绿点，隐藏四周框、圆环与控制者名牌；
   - `idle-keep`（会话空闲保持）：单批动作结束或 `observe` 后保持浅蓝边框、小圆环与控制者名牌（托盘切空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时后边框、圆环与名牌一起消失。
 - **控制者名牌（pill 标签）**：
@@ -54,11 +55,11 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 
 - **支持图形（`shapes` 数组）**：
   - `text`：`{ type: "text", x, y, text, fontSize?, color? }`（默认字号 18）
-  - `rect`：`{ type: "rect", x, y, width, height, color?, strokeWidth? }`
-  - `circle` / `ellipse`：`{ type: "circle" | "ellipse", cx, cy, rx, ry, color?, strokeWidth? }`（`circle` 亦支持传 `r`）
-  - `arrow`：`{ type: "arrow", x1, y1, x2, y2, color?, strokeWidth? }`
-  - `line`：`{ type: "line", x1, y1, x2, y2, color?, strokeWidth? }`
-  - 坐标均为**屏幕绝对坐标**；颜色（`color`）与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色（`#2563eb`）、线宽 `3px`。
+  - `rect`：`{ type: "rect", x, y, width, height, fill?, stroke?, color?, strokeWidth? }`
+  - `circle` / `ellipse`：`{ type: "circle" | "ellipse", cx, cy, rx, ry, fill?, stroke?, color?, strokeWidth? }`（`circle` 亦支持传 `r`）
+  - `arrow`：`{ type: "arrow", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
+  - `line`：`{ type: "line", x1, y1, x2, y2, stroke?, color?, strokeWidth? }`
+  - 坐标均为**屏幕绝对坐标**；`rect`/`circle`/`ellipse` 支持 `fill`（实心填充色，如 `#2563eb`、`rgba(37,99,235,0.4)`）与 `stroke`（描边色，兼容现有 `color` 作描边色），二者可单独指定（仅传 `fill` 时为无描边实心填充）或同时指定；颜色与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色描边（`#2563eb`）、线宽 `3px`。
 - **分组、自动消失与数量上限**：
   - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
   - `POST /v1/draw/clear` 支持按 `id` 清除单组，或不传 `id` 清空全部标注；
@@ -75,7 +76,8 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
       "id": "hint_submit",
       "ttlMs": 8000,
       "shapes": [
-        { "type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "color": "#2563eb", "strokeWidth": 3 },
+        { "type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "fill": "rgba(37,99,235,0.25)", "stroke": "#2563eb", "strokeWidth": 3 },
+        { "type": "circle", "cx": 400, "cy": 302, "r": 10, "fill": "#ef4444" },
         { "type": "arrow", "x1": 340, "y1": 240, "x2": 420, "y2": 280 },
         { "type": "text", "x": 420, "y": 252, "text": "点击确认按钮", "fontSize": 18 }
       ]
@@ -88,8 +90,8 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 
     res = dh.draw(
         [
-            {"type": "rect", "x": 420, "y": 280, "width": 160, "height": 44},
-            {"type": "circle", "cx": 500, "cy": 302, "rx": 24, "ry": 24, "color": "#ef4444"},
+            {"type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "fill": "rgba(37,99,235,0.25)", "stroke": "#2563eb"},
+            {"type": "circle", "cx": 500, "cy": 302, "rx": 24, "ry": 24, "fill": "#ef4444"},
             {"type": "text", "x": 420, "y": 252, "text": "目标区域", "fontSize": 18},
         ],
         id="hint_submit",
@@ -102,7 +104,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
     curl -sS -X POST http://127.0.0.1:17891/v1/draw \
       -H "Authorization: Bearer $FLICK_TOKEN" \
       -H "Content-Type: application/json" \
-      -d '{"id":"demo","ttlMs":5000,"shapes":[{"type":"rect","x":100,"y":100,"width":200,"height":80}]}'
+      -d '{"id":"demo","ttlMs":5000,"shapes":[{"type":"rect","x":100,"y":100,"width":200,"height":80,"fill":"rgba(37,99,235,0.3)","stroke":"#2563eb"}]}'
 
     curl -sS -X POST http://127.0.0.1:17891/v1/draw/clear \
       -H "Authorization: Bearer $FLICK_TOKEN" \
@@ -115,7 +117,13 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 - **防错执行闸（`expect` 上下文断言）**：`POST /v1/act`（及 `helper/desktop_hand.py` 的 `act(..., expect=...)`、MCP `flick_act`）支持可选 `expect: { windowTitleIncludes?, processName?, controlNameIncludes? }`。执行前（高风险挂起判断之前，`dryRun` 时也会核对）自动做一次前台窗口 `observe` 校验：`windowTitleIncludes` 大小写不敏感子串匹配标题、`processName` 大小写不敏感匹配进程名（容忍 `.exe` 后缀差异）、`controlNameIncludes` 核对前台控件树存在对应名称控件。任一不符整批中止、零步执行，返回 `HTTP 409` `{ ok: false, contextMismatch: true, error, expected, actual }` 并记录脱敏日志（`result: "context_mismatch"`）；`dryRun` 时返回 `expectCheck: { ok, actual }` 并保留完整风险汇报。Python helper 遇到 `409 contextMismatch` 与 `202` 一样原样返回 dict 不抛错。不传 `expect` 时行为保持不变。派单防错规范与示例见 [docs/派单模板.md](docs/派单模板.md)。
 - **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
 - **审批绑定与短时过期**：创建待审批批次时自动记录绑定快照——`actionsHash`（动作摘要规范化 JSON 的 SHA-256）、前台窗口（`hwnd`/`pid`/`title`/`processName`）、焦点控件（`name`/`role`/`rect`，如有；密码控件名已脱敏）、`controlsHash`（前台控件 `name+role+rect` 规范化 SHA-256）、`createdAt` 与 `expiresAt`（默认 120 秒，可通过 `DESKTOP_HAND_APPROVAL_TTL_MS` 或 `--approval-ttl-ms` 配置 `approvalTtlMs`）。调用 `/v1/approve` 批准（`approve: true`）时强制核验：未过期、当前前台窗口 `hwnd/pid` 一致、焦点控件 `name+role` 相同且 `rect` 容差 ≤ 4px；任一不符立即作废该审批（从待审批队列移除、恢复被控提示）、零步执行，返回 `HTTP 409` `{ ok: false, approvalInvalid: true, reason: 'expired' | 'window_changed' | 'focus_changed', error }` 并写入动作日志。拒绝（`approve: false`）行为不变；Python helper 收到 `409 approvalInvalid` 原样返回 dict 不抛错，MCP `flick_approve` 格式化输出作废原因。
-- **Esc 急停**：后台轮询物理 Esc（查 GetAsyncKeyState 高低位，短按也抓），按下立即中止当前批、取消挂起审批；`/v1/stop` 远程停、`/v1/resume` 恢复。
+- **多重停法冗余（急停与恢复）**：
+  - **Esc 单键急停**：后台 50ms 轮询物理 `Esc`（查 `GetAsyncKeyState` 高低位，短按也能捕获，记 `stopReason: "esc_emergency_stop"`）。
+  - **Ctrl+Alt+Esc 全局热键（键盘第二停法）**：启动时通过 Win32 `RegisterHotKey` 注册 `Ctrl+Alt+Esc`（`MOD_CONTROL | MOD_ALT | MOD_NOREPEAT` + `VK_ESCAPE`），与 Esc 单键、`/v1/stop` 并列，按下即触发急停（记 `stopReason: "hotkey_emergency_stop"`）；若因被其他程序占用等原因注册失败，**只记警告日志绝不拖垮 daemon**，其余停法照常生效。
+  - **托盘一键禁用/启用**：点击系统托盘图标**右键菜单**可查看当前状态并一键选择「禁用 Flick（急停）」或「启用 Flick（恢复）」；也可直接**左键双击**托盘图标切换禁用/启用（悬停 tooltip 实时展示当前状态与急停原因，禁用记 `stopReason: "tray_disable"`）。
+  - **远程 HTTP 急停**：`POST /v1/stop` 远程触发急停（记 `stopReason: "api_stop"`）。
+  - **禁用/急停效果与状态查询**：任一停法触发后立即进入统一 `stopped` 状态——中止当前批、清空挂起审批与屏幕标注、**所有 `POST /v1/act` 拒绝返回 `HTTP 409`**、桌面提示全隐、仅留托盘红点；`GET /v1/status` 返回 `stopped: true` 与 `stopReason`（正常运行时为 `stopped: false, stopReason: null`）。
+  - **恢复运行**：通过托盘右键「启用 Flick（恢复）」、左键双击托盘图标，或调用 `POST /v1/resume` 恢复正常。
 - **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
 - **焦点守卫**：type/key 前核对前台窗口与子焦点，焦点被切走就阻止输入；click/key/wait 后刷新快照，合法焦点变化不误拦。
 - **脱敏与日志**：密码控件不读 Name/Value；type 日志只记长度；token 不进日志；截图不落盘。
@@ -147,7 +155,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
       ```
   - **断连 fail-closed**：`act` 执行期间若 helper/客户端连接断开，已开始批次的安全闸（Esc 急停、`/v1/stop`、用户忙碌让行）照常生效并清理状态；请求体未完整送达前断连则零步执行；daemon 在无请求时不主动执行任何桌面动作。
 
-已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：日志哈希链与托盘一键禁用待补。
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：日志哈希链待补。
 
 ## 来源与许可
 

@@ -8,8 +8,13 @@ import {
   computeActionsHash,
   computeControlsSnapshotHash,
   DEFAULT_APPROVAL_TTL_MS,
+  EMERGENCY_STOP_HOTKEY_ID,
+  EMERGENCY_STOP_HOTKEY_MODIFIERS,
+  EMERGENCY_STOP_HOTKEY_VK,
+  HOTKEY_MOD,
   SafetyManager,
   sanitizeControl,
+  STOP_REASONS,
   summarizeAction,
   verifyBearerToken,
   VK_ESCAPE,
@@ -389,4 +394,130 @@ test('validatePendingApproval：过期、窗口变化、焦点变化与 4px 容�
   const expFail = safety.validatePendingApproval(recOk);
   assert.equal(expFail.valid, false);
   assert.equal(expFail.reason, 'expired');
+});
+
+test('Ctrl+Alt+Esc 全局热键：stub 注册与触发急停、清除审批/中止批、注销及失败只记日志不拖垮 daemon', () => {
+  assert.equal(
+    EMERGENCY_STOP_HOTKEY_MODIFIERS,
+    HOTKEY_MOD.CONTROL | HOTKEY_MOD.ALT | HOTKEY_MOD.NOREPEAT
+  );
+  assert.equal(EMERGENCY_STOP_HOTKEY_VK, VK_ESCAPE);
+
+  // 1. 正常注册与 stub 触发急停
+  const registered = [];
+  const unregistered = [];
+  const logs = [];
+  const warns = [];
+  const indicatorStates = [];
+
+  const nativeStub = {
+    registerHotKey(opts) {
+      registered.push(opts);
+      return { ok: true, id: opts.id, hwnd: 0 };
+    },
+    unregisterHotKey(id) {
+      unregistered.push(id);
+      return true;
+    },
+  };
+
+  const safety = new SafetyManager({
+    native: nativeStub,
+    indicator: {
+      setState(s) {
+        indicatorStates.push(s);
+      },
+    },
+    logSink: (e) => logs.push(e),
+    logger: { warn: (m) => warns.push(m) },
+  });
+
+  const regRes = safety.registerEmergencyHotKey();
+  assert.equal(regRes.ok, true);
+  assert.equal(safety.isEmergencyHotKeyRegistered(), true);
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].id, EMERGENCY_STOP_HOTKEY_ID);
+  assert.equal(registered[0].modifiers, EMERGENCY_STOP_HOTKEY_MODIFIERS);
+  assert.equal(registered[0].vk, VK_ESCAPE);
+  assert.equal(typeof registered[0].onTrigger, 'function');
+
+  // 准备活跃批次与挂起审批
+  const abortCtrl = safety.beginBatch();
+  safety.createPendingApproval({
+    kind: 'act',
+    goal: '待审',
+    payload: {},
+    steps: [],
+    highRiskSteps: [0],
+  });
+  assert.equal(safety.pendingCount(), 1);
+
+  // 触发 Ctrl+Alt+Esc 热键回调 -> 立即急停、中止批次、清审批、记录 stopReason
+  registered[0].onTrigger();
+  assert.equal(safety.isStopped(), true);
+  assert.equal(safety.getStopReason(), STOP_REASONS.HOTKEY);
+  assert.equal(abortCtrl.signal.aborted, true);
+  assert.equal(safety.pendingCount(), 0);
+  assert.equal(indicatorStates[indicatorStates.length - 1], 'stopped');
+  assert.ok(
+    logs.some((e) => e.tool === 'stop' && e.result === 'stopped' && e.reason === STOP_REASONS.HOTKEY)
+  );
+
+  // 恢复后 stopReason 清空
+  safety.resume();
+  assert.equal(safety.isStopped(), false);
+  assert.equal(safety.getStopReason(), null);
+  assert.equal(indicatorStates[indicatorStates.length - 1], 'idle');
+
+  // 注销幂等
+  assert.equal(safety.unregisterEmergencyHotKey(), true);
+  assert.equal(safety.unregisterEmergencyHotKey(), false);
+  assert.deepEqual(unregistered, [EMERGENCY_STOP_HOTKEY_ID]);
+  assert.equal(warns.length, 0);
+
+  // 2. 热键注册返回失败或抛错：只记日志，不抛错、不拖垮 daemon，Esc 与 /v1/stop 仍可用
+  for (const mode of ['return_false', 'throw_error', 'missing_fn']) {
+    const failWarns = [];
+    const failLogs = [];
+    let escDown = false;
+    const failNative =
+      mode === 'return_false'
+        ? {
+            registerHotKey: () => ({ ok: false, errorCode: 1409, error: '热键已被占用' }),
+            isKeyDown: (vk) => vk === VK_ESCAPE && escDown,
+          }
+        : mode === 'throw_error'
+          ? {
+              registerHotKey: () => {
+                throw new Error('mock RegisterHotKey throw');
+              },
+              isKeyDown: (vk) => vk === VK_ESCAPE && escDown,
+            }
+          : {
+              isKeyDown: (vk) => vk === VK_ESCAPE && escDown,
+            };
+
+    const failSafety = new SafetyManager({
+      native: failNative,
+      logSink: (e) => failLogs.push(e),
+      logger: { warn: (m) => failWarns.push(m) },
+    });
+
+    let res;
+    assert.doesNotThrow(() => {
+      res = failSafety.registerEmergencyHotKey();
+    });
+    assert.equal(res.ok, false);
+    assert.equal(failSafety.isEmergencyHotKeyRegistered(), false);
+    assert.equal(failWarns.length, 1);
+    assert.ok(failLogs.some((e) => e.tool === 'hotkey' && e.result === 'register_failed'));
+
+    // Esc 单键急停仍正常工作
+    escDown = true;
+    assert.equal(failSafety.checkEmergencyStop(), true);
+    assert.equal(failSafety.getStopReason(), STOP_REASONS.ESC);
+    escDown = false;
+    failSafety.resume();
+    assert.equal(failSafety.isStopped(), false);
+  }
 });

@@ -112,10 +112,33 @@ const AC_SRC_ALPHA = 0x01;
 const NIM_ADD = 0x00000000;
 const NIM_MODIFY = 0x00000001;
 const NIM_DELETE = 0x00000002;
+const NIF_MESSAGE = 0x00000001;
 const NIF_ICON = 0x00000002;
 const NIF_TIP = 0x00000004;
 const IDI_APPLICATION = 32512;
 const PM_REMOVE = 0x0001;
+const WM_NULL = 0x0000;
+const WM_HOTKEY = 0x0312;
+const WM_APP = 0x8000;
+const WM_TRAYICON = WM_APP + 1;
+const WS_EX_TOOLWINDOW = 0x00000080;
+const MF_STRING = 0x00000000;
+const MF_GRAYED = 0x00000001;
+const MF_DISABLED = 0x00000002;
+const MF_SEPARATOR = 0x00000800;
+const TPM_LEFTALIGN = 0x0000;
+const TPM_RIGHTBUTTON = 0x0002;
+const TPM_NONOTIFY = 0x0080;
+const TPM_RETURNCMD = 0x0100;
+
+// RegisterHotKey 修饰键常量（Win32 MOD_*）
+export const HOTKEY_MOD = Object.freeze({
+  ALT: 0x0001,
+  CONTROL: 0x0002,
+  SHIFT: 0x0004,
+  WIN: 0x0008,
+  NOREPEAT: 0x4000,
+});
 const TRANSPARENT = 1;
 const DT_LEFT = 0x00000000;
 const DT_CENTER = 0x00000001;
@@ -385,8 +408,21 @@ export function ensureWin32Bindings() {
       ),
       TranslateMessage: user32.func('bool __stdcall TranslateMessage(MSG *lpMsg)'),
       DispatchMessageW: user32.func('intptr __stdcall DispatchMessageW(MSG *lpMsg)'),
+      CreatePopupMenu: user32.func('uintptr __stdcall CreatePopupMenu()'),
+      AppendMenuW: user32.func(
+        'bool __stdcall AppendMenuW(uintptr hMenu, uint32 uFlags, uintptr uIDNewItem, str16 lpNewItem)'
+      ),
+      TrackPopupMenu: user32.func(
+        'uint32 __stdcall TrackPopupMenu(uintptr hMenu, uint32 uFlags, int x, int y, int nReserved, uintptr hWnd, void *prcRect)'
+      ),
+      DestroyMenu: user32.func('bool __stdcall DestroyMenu(uintptr hMenu)'),
+      RegisterHotKey: user32.func(
+        'bool __stdcall RegisterHotKey(uintptr hWnd, int id, uint32 fsModifiers, uint32 vk)'
+      ),
+      UnregisterHotKey: user32.func('bool __stdcall UnregisterHotKey(uintptr hWnd, int id)'),
     },
     kernel32: {
+      GetLastError: kernel32.func('uint32 __stdcall GetLastError()'),
       GetTickCount: kernel32.func('uint32 __stdcall GetTickCount()'),
       GetCurrentProcess: kernel32.func('uintptr __stdcall GetCurrentProcess()'),
       GetModuleHandleW: kernel32.func('uintptr __stdcall GetModuleHandleW(str16 lpModuleName)'),
@@ -498,13 +534,16 @@ function rgbToColorRef(rgb) {
 /**
  * 构造 NOTIFYICONDATAW 结构体对象。
  */
-function buildNotifyIconData(api, { hwnd, id, flags, hIcon = 0, tooltip = '' }) {
+function buildNotifyIconData(
+  api,
+  { hwnd, id, flags, hIcon = 0, tooltip = '', callbackMessage = 0 }
+) {
   return {
     cbSize: api.koffi.sizeof(api.types.NOTIFYICONDATAW),
     hWnd: hwnd,
     uID: id,
     uFlags: flags,
-    uCallbackMessage: 0,
+    uCallbackMessage: callbackMessage,
     hIcon,
     szTip: encodeUtf16Fixed(tooltip, 128),
     dwState: 0,
@@ -1282,6 +1321,8 @@ export function buildBadgePixelsBGRA({
  */
 export function createNative() {
   const getApi = () => ensureWin32Bindings();
+  const trayHandlers = new Map(); // hwnd -> { id, onEvent }
+  const hotkeyHandlers = new Map(); // id -> { hwnd, modifiers, vk, onTrigger }
 
   function getProcessName(pid) {
     const api = getApi();
@@ -1697,14 +1738,15 @@ export function createNative() {
     },
 
     /**
-     * 创建隐藏消息窗口并注册 Windows 系统托盘图标（Shell_NotifyIconW）。
+     * 创建隐藏窗口并注册 Windows 系统托盘图标（Shell_NotifyIconW，支持回调事件与右键菜单）。
      */
-    createTrayIcon({ id = 1, tooltip = '', colorRgb = [34, 197, 94] } = {}) {
+    createTrayIcon({ id = 1, tooltip = '', colorRgb = [34, 197, 94], onEvent = null } = {}) {
       const api = getApi();
       const hInstance = Number(api.kernel32.GetModuleHandleW(null));
+      // 使用隐藏的 WS_EX_TOOLWINDOW 顶层窗口（不显示、不进任务栏），以便 SetForegroundWindow + TrackPopupMenu 正常关闭菜单
       const hwnd = Number(
         api.user32.CreateWindowExW(
-          0,
+          WS_EX_TOOLWINDOW,
           'STATIC',
           '',
           WS_POPUP,
@@ -1712,7 +1754,7 @@ export function createNative() {
           0,
           0,
           0,
-          HWND_MESSAGE,
+          0,
           0,
           hInstance,
           0
@@ -1725,9 +1767,10 @@ export function createNative() {
       const nid = buildNotifyIconData(api, {
         hwnd,
         id,
-        flags: NIF_ICON | NIF_TIP,
+        flags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
         hIcon: icon.hIcon,
         tooltip,
+        callbackMessage: WM_TRAYICON,
       });
       const ok = api.shell32.Shell_NotifyIconW(NIM_ADD, nid);
       if (!ok) {
@@ -1735,7 +1778,91 @@ export function createNative() {
         api.user32.DestroyWindow(hwnd);
         throw new Error('Shell_NotifyIconW(NIM_ADD) 调用失败');
       }
+      if (typeof onEvent === 'function') {
+        trayHandlers.set(hwnd, { id, onEvent });
+      }
       return { hwnd, id, hIcon: icon.hIcon, ownedIcon: icon.owned };
+    },
+
+    /**
+     * 在当前鼠标位置弹出系统托盘右键菜单并返回选中的命令 ID（取消返回 0）。
+     */
+    showTrayMenu(handle, items = []) {
+      if (!handle || !handle.hwnd || !Array.isArray(items) || items.length === 0) return 0;
+      const api = getApi();
+      const hMenu = Number(api.user32.CreatePopupMenu());
+      if (!hMenu) {
+        throw new Error('CreatePopupMenu 调用失败');
+      }
+      try {
+        for (const item of items) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.type === 'separator') {
+            api.user32.AppendMenuW(hMenu, MF_SEPARATOR, 0, null);
+          } else {
+            const flags =
+              MF_STRING | (item.enabled === false ? MF_GRAYED | MF_DISABLED : 0);
+            api.user32.AppendMenuW(hMenu, flags, Number(item.id) || 0, String(item.label ?? ''));
+          }
+        }
+        const pt = { x: 0, y: 0 };
+        api.user32.GetCursorPos(pt);
+        api.user32.SetForegroundWindow(handle.hwnd);
+        const cmdId = Number(
+          api.user32.TrackPopupMenu(
+            hMenu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            handle.hwnd,
+            null
+          )
+        );
+        api.user32.PostMessageW(handle.hwnd, WM_NULL, 0, 0);
+        return cmdId;
+      } finally {
+        api.user32.DestroyMenu(hMenu);
+      }
+    },
+
+    /**
+     * 注册全局热键（RegisterHotKey），热键触发时在 pumpMessages 中回调 onTrigger。
+     */
+    registerHotKey({ id = 1, modifiers = 0, vk = 0, hwnd = 0, onTrigger = null } = {}) {
+      const api = getApi();
+      const hotkeyId = Number(id);
+      const targetHwnd = Number(hwnd) || 0;
+      const ok = Boolean(
+        api.user32.RegisterHotKey(targetHwnd, hotkeyId, modifiers >>> 0, vk >>> 0)
+      );
+      if (!ok) {
+        const errCode = Number(api.kernel32.GetLastError());
+        return {
+          ok: false,
+          id: hotkeyId,
+          errorCode: errCode,
+          error: `RegisterHotKey 失败 (Win32 error ${errCode})`,
+        };
+      }
+      hotkeyHandlers.set(hotkeyId, {
+        hwnd: targetHwnd,
+        modifiers: modifiers >>> 0,
+        vk: vk >>> 0,
+        onTrigger: typeof onTrigger === 'function' ? onTrigger : null,
+      });
+      return { ok: true, id: hotkeyId, hwnd: targetHwnd };
+    },
+
+    /**
+     * 注销已注册的全局热键（UnregisterHotKey）。
+     */
+    unregisterHotKey(id) {
+      const hotkeyId = Number(id);
+      const entry = hotkeyHandlers.get(hotkeyId);
+      hotkeyHandlers.delete(hotkeyId);
+      const api = getApi();
+      return Boolean(api.user32.UnregisterHotKey(entry?.hwnd ?? 0, hotkeyId));
     },
 
     /**
@@ -1771,6 +1898,7 @@ export function createNative() {
     removeTrayIcon(handle) {
       if (!handle || !handle.hwnd) return false;
       const api = getApi();
+      trayHandlers.delete(handle.hwnd);
       try {
         const nid = buildNotifyIconData(api, {
           hwnd: handle.hwnd,
@@ -2382,7 +2510,7 @@ export function createNative() {
     },
 
     /**
-     * 非阻塞排空当前线程的 Win32 窗口消息队列，防止 overlay/托盘窗口无响应。
+     * 非阻塞排空当前线程的 Win32 窗口消息队列，分发全局热键（WM_HOTKEY）与托盘交互（WM_TRAYICON）。
      */
     pumpMessages(maxBatch = 64) {
       const api = getApi();
@@ -2396,8 +2524,39 @@ export function createNative() {
       };
       let count = 0;
       while (count < maxBatch && api.user32.PeekMessageW(msg, 0, 0, 0, PM_REMOVE)) {
-        api.user32.TranslateMessage(msg);
-        api.user32.DispatchMessageW(msg);
+        const msgId = Number(msg.message);
+        if (msgId === WM_HOTKEY) {
+          const hotkeyId = Number(msg.wParam);
+          const entry = hotkeyHandlers.get(hotkeyId);
+          if (entry && typeof entry.onTrigger === 'function') {
+            try {
+              entry.onTrigger({
+                id: hotkeyId,
+                wParam: hotkeyId,
+                lParam: Number(msg.lParam),
+              });
+            } catch {
+              // 热键回调异常不得拖垮消息泵
+            }
+          }
+        } else if (msgId === WM_TRAYICON) {
+          const hwnd = Number(msg.hwnd);
+          const entry = trayHandlers.get(hwnd);
+          if (entry && typeof entry.onEvent === 'function') {
+            try {
+              entry.onEvent({
+                hwnd,
+                id: Number(msg.wParam),
+                mouseMsg: Number(msg.lParam) & 0xffff,
+              });
+            } catch {
+              // 托盘事件回调异常不得拖垮消息泵
+            }
+          }
+        } else {
+          api.user32.TranslateMessage(msg);
+          api.user32.DispatchMessageW(msg);
+        }
         count += 1;
       }
       return count;

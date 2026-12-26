@@ -692,9 +692,17 @@ class DesktopHandClientTests(unittest.TestCase):
             self.assertEqual(self.mock_srv.requests[-1]["controller"], "custombot")
 
     def test_draw_and_clear_draw(self):
-        """验证 draw() 与 clear_draw() 路径、请求体字段、身份头及客户端/模块级调用。"""
+        """验证 draw() 与 clear_draw() 路径、请求体字段（含 fill/stroke）、身份头及客户端/模块级调用。"""
         shapes = [
-            {"type": "rect", "x": 100, "y": 100, "width": 200, "height": 80},
+            {
+                "type": "rect",
+                "x": 100,
+                "y": 100,
+                "width": 200,
+                "height": 80,
+                "fill": "#22c55e",
+                "stroke": "#ef4444",
+            },
             {"type": "text", "x": 100, "y": 72, "text": "点击这里", "fontSize": 18, "color": "#2563eb"},
             {"type": "arrow", "x1": 50, "y1": 50, "x2": 100, "y2": 100},
         ]
@@ -705,6 +713,8 @@ class DesktopHandClientTests(unittest.TestCase):
             ttl_ms=8000,
             color="#ef4444",
             stroke_width=4,
+            fill="rgba(34,197,94,0.3)",
+            stroke="#1d4ed8",
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["id"], "hint_1")
@@ -721,6 +731,8 @@ class DesktopHandClientTests(unittest.TestCase):
                 "id": "hint_1",
                 "ttlMs": 8000,
                 "color": "#ef4444",
+                "stroke": "#1d4ed8",
+                "fill": "rgba(34,197,94,0.3)",
                 "strokeWidth": 4,
             },
         )
@@ -734,15 +746,19 @@ class DesktopHandClientTests(unittest.TestCase):
         self.assertEqual(clr_req["body"], {"id": "hint_1"})
         self.assertEqual(clr_req["controller"], "muse")
 
-        # 模块级 draw / clear_draw（全清 + 自定义身份头）
+        # 模块级 draw / clear_draw（含 fill + 自定义身份头 + 全清）
         mod_draw = dh.draw(
-            [{"type": "circle", "cx": 200, "cy": 200, "rx": 30, "ry": 30}],
+            [{"type": "circle", "cx": 200, "cy": 200, "rx": 30, "ry": 30, "fill": "#ef4444"}],
+            fill="#ef4444",
+            stroke="none",
             base_url=self.mock_srv.base_url,
             token=EXPECTED_TOKEN,
             controller="antigravity",
         )
         self.assertTrue(mod_draw["ok"])
         self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["fill"], "#ef4444")
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["stroke"], "none")
 
         mod_clr = dh.clear_draw(
             base_url=self.mock_srv.base_url,

@@ -100,11 +100,14 @@ export function createDaemonServer({
 
       if (method === 'GET' && pathname === '/v1/status') {
         const busy = Boolean(safety?.isUserBusy?.().busy);
+        const stopped = Boolean(safety?.isStopped?.());
+        const stopReason = stopped ? (safety?.getStopReason?.() ?? null) : null;
         sendJson(res, 200, {
           ok: true,
           version,
           busy,
-          stopped: Boolean(safety?.isStopped?.()),
+          stopped,
+          stopReason,
           elevated: Boolean(elevated),
           pendingApprovals: safety?.pendingCount?.() ?? 0,
           uptimeSec: Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000)),
@@ -189,9 +192,11 @@ export function createDaemonServer({
         }
         if (safety.checkEmergencyStop()) {
           syncPostResolutionIndicator();
+          const stopReason = safety.getStopReason?.() ?? null;
           sendJson(res, 409, {
             ok: false,
             stopped: true,
+            ...(stopReason ? { stopReason } : {}),
             error: 'daemon 处于急停状态，无法执行已批准批次',
           });
           return;
@@ -290,6 +295,7 @@ export function createDaemonServer({
         sendJson(res, 200, {
           ok: true,
           stopped: out.stopped,
+          stopReason: out.stopReason ?? null,
           clearedPending: out.clearedPending,
           pendingApprovals: safety.pendingCount(),
         });
@@ -297,7 +303,7 @@ export function createDaemonServer({
       }
 
       if (method === 'POST' && pathname === '/v1/resume') {
-        const out = safety.resume();
+        const out = safety.resume({ reason: 'api_resume' });
         if (indicator && indicator !== safety?.indicator) {
           indicator.setState('idle');
         }

@@ -213,8 +213,13 @@ describe('Flick MCP server', () => {
       const drawTool = listResp.result.tools.find((t) => t.name === 'flick_draw');
       assert.ok(drawTool);
       assert.match(drawTool.description, /click-through/);
+      assert.match(drawTool.description, /fill/);
       assert.deepEqual(drawTool.inputSchema.properties.op.enum, ['draw', 'clear']);
       assert.equal(drawTool.inputSchema.properties.ttlMs.maximum, 60000);
+      assert.equal(drawTool.inputSchema.properties.fill.type, 'string');
+      assert.equal(drawTool.inputSchema.properties.stroke.type, 'string');
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.fill.type, 'string');
+      assert.equal(drawTool.inputSchema.properties.shapes.items.properties.stroke.type, 'string');
       assert.deepEqual(drawTool.inputSchema.properties.shapes.items.properties.type.enum, [
         'text',
         'rect',
@@ -388,7 +393,7 @@ describe('Flick MCP server', () => {
       assert.equal(resumeRes.result.isError, false);
       assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
 
-      // 7. flick_draw（draw + clear 按 id + clear 全部 + 参数校验）
+      // 7. flick_draw（draw 含 fill/stroke + clear 按 id + clear 全部 + 参数校验）
       const drawRes = await client.request('tools/call', {
         name: 'flick_draw',
         arguments: {
@@ -396,9 +401,12 @@ describe('Flick MCP server', () => {
           id: 'mcp_box',
           ttlMs: 8000,
           color: '#2563eb',
+          stroke: '#1d4ed8',
+          fill: 'rgba(37,99,235,0.25)',
           strokeWidth: 4,
           shapes: [
-            { type: 'rect', x: 100, y: 120, width: 160, height: 60 },
+            { type: 'rect', x: 100, y: 120, width: 160, height: 60, fill: '#22c55e', stroke: '#ef4444' },
+            { type: 'circle', cx: 300, cy: 150, r: 20, fill: '#ef4444' },
             { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
           ],
         },
@@ -410,9 +418,12 @@ describe('Flick MCP server', () => {
         id: 'mcp_box',
         ttlMs: 8000,
         color: '#2563eb',
+        stroke: '#1d4ed8',
+        fill: 'rgba(37,99,235,0.25)',
         strokeWidth: 4,
         shapes: [
-          { type: 'rect', x: 100, y: 120, width: 160, height: 60 },
+          { type: 'rect', x: 100, y: 120, width: 160, height: 60, fill: '#22c55e', stroke: '#ef4444' },
+          { type: 'circle', cx: 300, cy: 150, r: 20, fill: '#ef4444' },
           { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
         ],
       });

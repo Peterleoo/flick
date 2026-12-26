@@ -354,8 +354,20 @@ class DesktopHandClient:
             body["args"] = args
         return self._request("POST", "/v1/window", body)
 
-    def draw(self, shapes, id=None, ttl_ms=None, color=None, stroke_width=None):
-        """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。"""
+    def draw(
+        self,
+        shapes,
+        id=None,
+        ttl_ms=None,
+        color=None,
+        stroke_width=None,
+        fill=None,
+        stroke=None,
+    ):
+        """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
+
+        rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
+        """
         body = {"shapes": shapes}
         if id is not None:
             body["id"] = id
@@ -363,6 +375,10 @@ class DesktopHandClient:
             body["ttlMs"] = ttl_ms
         if color is not None:
             body["color"] = color
+        if stroke is not None:
+            body["stroke"] = stroke
+        if fill is not None:
+            body["fill"] = fill
         if stroke_width is not None:
             body["strokeWidth"] = stroke_width
         return self._request("POST", "/v1/draw", body)
@@ -495,6 +511,8 @@ def draw(
     ttl_ms=None,
     color=None,
     stroke_width=None,
+    fill=None,
+    stroke=None,
     *,
     base_url=None,
     token=None,
@@ -502,7 +520,10 @@ def draw(
     timeout=DEFAULT_TIMEOUT,
     controller=None,
 ):
-    """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。"""
+    """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
+
+    rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
+    """
     return DesktopHandClient(
         base_url=base_url,
         token=token,
@@ -515,6 +536,8 @@ def draw(
         ttl_ms=ttl_ms,
         color=color,
         stroke_width=stroke_width,
+        fill=fill,
+        stroke=stroke,
     )
 
 

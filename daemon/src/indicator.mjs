@@ -42,6 +42,36 @@ export const DEFAULT_USER_INPUT_POLL_INTERVAL_MS = 80; // <300ms 退让消失延
 export const DEFAULT_MAX_GOAL_LENGTH = 48;
 export const MAX_TRAY_TOOLTIP_LENGTH = 127; // NOTIFYICONDATAW.szTip 最大 127 个 UTF-16 字符 + '\0'
 
+// 系统托盘右键菜单命令 ID 与回调鼠标事件常量
+export const TRAY_MENU_CMD = Object.freeze({
+  STATUS: 1000,
+  DISABLE: 1001,
+  ENABLE: 1002,
+});
+
+export const TRAY_EVENTS = Object.freeze({
+  RBUTTONUP: 0x0205, // WM_RBUTTONUP
+  CONTEXTMENU: 0x007b, // WM_CONTEXTMENU
+  LBUTTONDBLCLK: 0x0203, // WM_LBUTTONDBLCLK
+});
+
+const STOP_REASON_LABELS = Object.freeze({
+  tray_disable: '托盘禁用',
+  hotkey_emergency_stop: 'Ctrl+Alt+Esc',
+  esc_emergency_stop: 'Esc',
+  api_stop: 'API',
+});
+
+export function formatStopReasonLabel(stopReason) {
+  if (typeof stopReason !== 'string') return '';
+  const trimmed = stopReason.trim();
+  if (!trimmed) return '';
+  if (Object.prototype.hasOwnProperty.call(STOP_REASON_LABELS, trimmed)) {
+    return STOP_REASON_LABELS[trimmed];
+  }
+  return truncateGoal(trimmed, 24);
+}
+
 // 各状态配色（RGB）
 export const INDICATOR_COLORS = Object.freeze({
   idle: Object.freeze([34, 197, 94]), // 绿色：空闲就绪（托盘）
@@ -124,7 +154,7 @@ export function formatBannerText(state, goal = '', maxGoalLength = DEFAULT_MAX_G
  * 生成系统托盘 tooltip 文案（覆盖空闲/执行中/待审批/急停，限长 127 UTF-16 码元）。
  * idle-keep / yielding 时托盘保持空闲状态显示。
  */
-export function formatTrayTooltip(state, goal = '') {
+export function formatTrayTooltip(state, goal = '', { stopReason = null } = {}) {
   const shortGoal = truncateGoal(goal, 64);
   if (state === 'acting') {
     return clampTrayTooltip(shortGoal ? `Flick - 执行中: ${shortGoal}` : 'Flick - 执行中');
@@ -133,9 +163,60 @@ export function formatTrayTooltip(state, goal = '') {
     return clampTrayTooltip(shortGoal ? `Flick - 待审批: ${shortGoal}` : 'Flick - 待审批');
   }
   if (state === 'stopped') {
-    return 'Flick - 急停';
+    const reasonLabel = formatStopReasonLabel(stopReason);
+    return clampTrayTooltip(reasonLabel ? `Flick - 急停（${reasonLabel}）` : 'Flick - 急停');
   }
   return 'Flick - 空闲';
+}
+
+/**
+ * 纯函数：生成托盘右键菜单项（顶部只读状态项 + 分隔线 + 一键禁用/启用切换项）。
+ */
+export function buildTrayMenuItems(state, { goal = '', stopReason = null } = {}) {
+  const isStopped = state === 'stopped';
+  const shortGoal = truncateGoal(goal, 32);
+  let statusLabel = '状态: 空闲（已启用）';
+  if (isStopped) {
+    const reasonLabel = formatStopReasonLabel(stopReason);
+    statusLabel = reasonLabel ? `状态: 已禁用（${reasonLabel}）` : '状态: 已禁用（急停）';
+  } else if (state === 'acting') {
+    statusLabel = shortGoal ? `状态: 执行中（${shortGoal}）` : '状态: 执行中';
+  } else if (state === 'approval') {
+    statusLabel = shortGoal ? `状态: 待审批（${shortGoal}）` : '状态: 待审批';
+  }
+
+  return [
+    { id: TRAY_MENU_CMD.STATUS, label: statusLabel, enabled: false },
+    { type: 'separator' },
+    isStopped
+      ? { id: TRAY_MENU_CMD.ENABLE, label: '启用 Flick（恢复）', enabled: true }
+      : { id: TRAY_MENU_CMD.DISABLE, label: '禁用 Flick（急停）', enabled: true },
+  ];
+}
+
+/**
+ * 纯函数：将 Win32 托盘菜单命令 ID 映射为语义动作（'disable' | 'enable' | 'status' | null）。
+ */
+export function mapTrayMenuCommand(commandId) {
+  const id = Number(commandId);
+  if (id === TRAY_MENU_CMD.DISABLE) return 'disable';
+  if (id === TRAY_MENU_CMD.ENABLE) return 'enable';
+  if (id === TRAY_MENU_CMD.STATUS) return 'status';
+  return null;
+}
+
+/**
+ * 纯函数：将 Win32 托盘鼠标回调事件映射为交互意图（右键弹出菜单，左键双击切换禁用/启用）。
+ */
+export function mapTrayIconEvent(mouseMsg, { isStopped = false } = {}) {
+  const code = Number(mouseMsg);
+  if (code === TRAY_EVENTS.RBUTTONUP || code === TRAY_EVENTS.CONTEXTMENU) {
+    return 'open_menu';
+  }
+  if (code === TRAY_EVENTS.LBUTTONDBLCLK) {
+    return isStopped ? 'enable' : 'disable';
+  }
+  return null;
 }
 
 /**
@@ -154,6 +235,7 @@ export function computeIndicatorView(
     controller = '',
     badgeHeight = DEFAULT_BADGE_HEIGHT_PX,
     badgeGap = DEFAULT_BADGE_GAP_PX,
+    stopReason = null,
   } = {}
 ) {
   if (!INDICATOR_STATE_SET.has(state)) {
@@ -161,7 +243,8 @@ export function computeIndicatorView(
   }
   const cleanGoal = truncateGoal(goal, maxGoalLength);
   const cleanController = normalizeControllerName(controller);
-  const showSessionOverlay = state !== 'idle' && state !== 'yielding';
+  // idle / yielding / stopped（禁用急停）均隐藏全部屏幕提示（边框/圆环/名牌/浮窗），仅留托盘图标
+  const showSessionOverlay = state !== 'idle' && state !== 'yielding' && state !== 'stopped';
   const showBanner = state === 'approval';
   const showControllerBadge = showSessionOverlay && cleanController.length > 0;
   const overlayColor = INDICATOR_COLORS[state] ?? INDICATOR_COLORS.idle;
@@ -179,7 +262,7 @@ export function computeIndicatorView(
     controller: cleanController,
     tray: {
       visible: true,
-      tooltip: formatTrayTooltip(state, goal),
+      tooltip: formatTrayTooltip(state, goal, { stopReason }),
       colorRgb: trayColor,
       tone: trayTone,
     },
@@ -395,7 +478,8 @@ export function computeBannerPosition(workArea, bannerWidth, bannerHeight, margi
  *     检测到非合成用户输入立即切 yielding、隐藏全部 overlay（无灰色残影）、托盘切空闲绿，且用户停手后不自动重现，
  *     直至下一次 agent 动作（act / observe）才重新显示
  *   - approval 保持橙框 + 橙环 + 名牌 + 审批浮窗直至审批结束
- *   - stopped 保持红框 + 红环 + 名牌直至 resume（无浮窗）
+ *   - stopped（禁用/急停）隐藏全部屏幕提示（边框/圆环/名牌/浮窗全隐），仅留托盘红点直至启用/resume
+ *   - 托盘支持右键菜单（查看状态 + 一键禁用/启用）与左键双击切换禁用/启用
  * - dispose() 清理托盘图标、overlay 窗口与所有定时器（幂等）
  * - 所有 Win32 失败只记录日志，绝不向调用方抛错
  */
@@ -403,6 +487,8 @@ export function createIndicator({
   native = null,
   safety = null,
   isUserBusy = null,
+  onTrayAction = null,
+  getStopReason = null,
   logger = console,
   maxGoalLength = DEFAULT_MAX_GOAL_LENGTH,
   borderThickness = DEFAULT_BORDER_THICKNESS_PX,
@@ -448,7 +534,24 @@ export function createIndicator({
       : safety && typeof safety.isUserBusy === 'function'
         ? () => safety.isUserBusy()
         : null;
+  let trayActionHandler =
+    typeof onTrayAction === 'function'
+      ? onTrayAction
+      : safety && typeof safety.stop === 'function' && typeof safety.resume === 'function'
+        ? (action) => {
+            if (action === 'disable') return safety.stop({ clear: true, reason: 'tray_disable' });
+            if (action === 'enable') return safety.resume({ reason: 'tray_enable' });
+            return null;
+          }
+        : null;
+  let stopReasonGetter =
+    typeof getStopReason === 'function'
+      ? getStopReason
+      : safety && typeof safety.getStopReason === 'function'
+        ? () => safety.getStopReason()
+        : null;
   let externalOverlayChecker = null;
+  let trayMenuOpen = false;
   const stateListeners = new Set();
 
   let trayHandle = null;
@@ -492,11 +595,72 @@ export function createIndicator({
     }
   }
 
+  function readStopReason() {
+    if (typeof stopReasonGetter !== 'function') return null;
+    const reason = safeCall('getStopReason', () => stopReasonGetter(), { silent: true });
+    return typeof reason === 'string' && reason.trim() ? reason.trim() : null;
+  }
+
   function buildView(state, goal) {
     return computeIndicatorView(state, goal, {
       ...baseViewOpts,
       controller: currentController,
+      stopReason: state === 'stopped' ? readStopReason() : null,
     });
+  }
+
+  function dispatchTrayMenuCommand(commandId) {
+    if (disposed) return { action: null, handled: false };
+    const action = mapTrayMenuCommand(commandId);
+    if (!action || action === 'status') {
+      return { action, handled: false };
+    }
+    if (typeof trayActionHandler === 'function') {
+      safeCall(`onTrayAction(${action})`, () => trayActionHandler(action));
+    } else if (action === 'disable') {
+      clearIdleTimer();
+      applyState('stopped', '');
+    } else if (action === 'enable') {
+      clearIdleTimer();
+      applyState('idle', '');
+    }
+    return { action, handled: true };
+  }
+
+  function dispatchTrayEvent(mouseMsg) {
+    if (disposed) return { intent: null, action: null, handled: false };
+    const intent = mapTrayIconEvent(mouseMsg, { isStopped: currentState === 'stopped' });
+    if (!intent) return { intent: null, action: null, handled: false };
+
+    if (intent === 'open_menu') {
+      if (trayMenuOpen) {
+        return { intent, items: [], commandId: 0, action: null, handled: false };
+      }
+      const items = buildTrayMenuItems(currentState, {
+        goal: currentGoal,
+        stopReason: currentState === 'stopped' ? readStopReason() : null,
+      });
+      if (!trayHandle || !native || typeof native.showTrayMenu !== 'function') {
+        return { intent, items, commandId: 0, action: null, handled: false };
+      }
+      trayMenuOpen = true;
+      let cmdId = 0;
+      try {
+        const res = safeCall('showTrayMenu', () => native.showTrayMenu(trayHandle, items));
+        cmdId = typeof res === 'number' && Number.isFinite(res) ? res : 0;
+      } finally {
+        trayMenuOpen = false;
+      }
+      if (cmdId > 0) {
+        const out = dispatchTrayMenuCommand(cmdId);
+        return { intent, items, commandId: cmdId, ...out };
+      }
+      return { intent, items, commandId: 0, action: null, handled: false };
+    }
+
+    const cmdId = intent === 'disable' ? TRAY_MENU_CMD.DISABLE : TRAY_MENU_CMD.ENABLE;
+    const out = dispatchTrayMenuCommand(cmdId);
+    return { intent, commandId: cmdId, ...out };
   }
 
   function startPumpIfNeeded() {
@@ -610,6 +774,10 @@ export function createIndicator({
             id: trayId,
             tooltip: view.tray.tooltip,
             colorRgb: view.tray.colorRgb,
+            onEvent: (ev) => {
+              const mouseMsg = ev && typeof ev === 'object' ? ev.mouseMsg : ev;
+              dispatchTrayEvent(mouseMsg);
+            },
           })
         );
         if (trayHandle) {
@@ -1014,6 +1182,29 @@ export function createIndicator({
       } else if (!userBusyChecker) {
         stopUserInputPolling();
       }
+    },
+
+    setTrayActionHandler(fn) {
+      trayActionHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    setStopReasonGetter(fn) {
+      stopReasonGetter = typeof fn === 'function' ? fn : null;
+    },
+
+    getTrayMenuItems() {
+      return buildTrayMenuItems(currentState, {
+        goal: currentGoal,
+        stopReason: currentState === 'stopped' ? readStopReason() : null,
+      });
+    },
+
+    handleTrayMenuCommand(commandId) {
+      return dispatchTrayMenuCommand(commandId);
+    },
+
+    handleTrayEvent(mouseMsg) {
+      return dispatchTrayEvent(mouseMsg);
     },
 
     setExternalOverlayChecker(fn) {

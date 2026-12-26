@@ -5,12 +5,18 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
-import { SafetyManager } from '../src/safety.mjs';
+import { SafetyManager, STOP_REASONS } from '../src/safety.mjs';
 import { createObserver } from '../src/observe.mjs';
 import { createInjector } from '../src/inject.mjs';
 import { createActRunner } from '../src/act.mjs';
 import { createWindowManager } from '../src/window.mjs';
 import { createCapturer } from '../src/capture.mjs';
+import {
+  createIndicator,
+  INDICATOR_COLORS,
+  TRAY_EVENTS,
+  TRAY_MENU_CMD,
+} from '../src/indicator.mjs';
 import { INTEGRITY_LEVEL } from '../src/native.mjs';
 
 async function startTestDaemon({
@@ -325,6 +331,7 @@ test('HTTP 全流程：observe -> act 高风险 202 挂起 -> approve 批准执�
 
     const statusStopped = await (await fetch(`${ctx.baseUrl}/v1/status`, { headers })).json();
     assert.equal(statusStopped.stopped, true);
+    assert.equal(statusStopped.stopReason, STOP_REASONS.API);
 
     const resumeRes = await fetch(`${ctx.baseUrl}/v1/resume`, {
       method: 'POST',
@@ -335,6 +342,7 @@ test('HTTP 全流程：observe -> act 高风险 202 挂起 -> approve 批准执�
 
     const statusResumed = await (await fetch(`${ctx.baseUrl}/v1/status`, { headers })).json();
     assert.equal(statusResumed.stopped, false);
+    assert.equal(statusResumed.stopReason, null);
 
     // 确认日志中绝不出现 token 或 type 原文
     const allLogs = JSON.stringify(ctx.logs);
@@ -905,5 +913,233 @@ test('断连 fail-closed（忙碌让行）：act 执行中连接断开后用户�
   } finally {
     releaseWaitResolve?.();
     await ctx.close();
+  }
+});
+
+test('停法冗余端到端：托盘右键/双击禁用与 Ctrl+Alt+Esc 热键急停均拒绝 act、提示全隐、托盘红点、status 带 stopReason，启用或 /v1/resume 恢复正常', async () => {
+  const token = 'redundant-stop-token-0123456789abcdef';
+  const sentBatches = [];
+  let nextMenuCmd = TRAY_MENU_CMD.DISABLE;
+  let trayOnEvent = null;
+  let hotkeyOnTrigger = null;
+  let nextHwnd = 3000;
+
+  const winInfo = {
+    hwnd: 500,
+    pid: 1234,
+    title: '工作窗口',
+    process: 'demo.exe',
+    rect: { x: 0, y: 0, width: 800, height: 600 },
+    foreground: true,
+  };
+  const controls = [
+    { role: 'button', name: '普通按钮', rect: { x: 20, y: 20, width: 80, height: 30 }, enabled: true, focused: false },
+  ];
+
+  const native = {
+    getTickCount: () => 50000,
+    getLastInputTime: () => 1000,
+    isKeyDown: () => false,
+    wasKeyPressed: () => false,
+    getForegroundWindow: () => winInfo,
+    getFocusedWindow: () => ({ hwnd: 500, hwndActive: 500, hwndFocus: 501 }),
+    getWindowInfo: (h) => (h === 500 ? winInfo : null),
+    listWindows: () => [winInfo],
+    focusWindow: () => true,
+    closeWindow: () => true,
+    getPrimaryScreenInfo: () => ({
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+    }),
+    getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    getCursorPos: () => ({ x: 300, y: 200 }),
+    createTrayIcon: (opts) => {
+      trayOnEvent = opts.onEvent;
+      return { hwnd: ++nextHwnd, id: opts.id, hIcon: 1, ownedIcon: true };
+    },
+    updateTrayIcon: () => true,
+    removeTrayIcon: () => true,
+    showTrayMenu: () => nextMenuCmd,
+    createOverlayWindow: () => ++nextHwnd,
+    renderSolidOverlay: () => true,
+    renderRingOverlay: () => true,
+    renderBadgeOverlay: () => true,
+    renderBannerOverlay: () => true,
+    moveOverlayWindow: () => true,
+    hideOverlayWindow: () => true,
+    destroyOverlayWindow: () => true,
+    pumpMessages: () => 0,
+    registerHotKey: (opts) => {
+      hotkeyOnTrigger = opts.onTrigger;
+      return { ok: true, id: opts.id, hwnd: 0 };
+    },
+    unregisterHotKey: () => true,
+    sendInputs: (inputs) => {
+      sentBatches.push(inputs);
+      return inputs.length;
+    },
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+  });
+  const safety = new SafetyManager({ native, indicator });
+  assert.equal(safety.registerEmergencyHotKey().ok, true);
+
+  const uia = { snapshot: () => ({ controls, truncated: false }) };
+  const observer = createObserver({ native, uia, safety });
+  const injector = createInjector({ native, safety, sleepFn: async () => {} });
+  const actRunner = createActRunner({
+    observer,
+    injector,
+    safety,
+    native,
+    indicator,
+    sleepFn: async () => {},
+  });
+  const windowManager = createWindowManager({ native, safety, observer });
+  const server = createDaemonServer({
+    token,
+    safety,
+    observer,
+    actRunner,
+    windowManager,
+    indicator,
+  });
+
+  const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    'X-Flick-Controller': 'muse',
+  };
+
+  try {
+    // 1. 初始正常执行 act -> 200，提示显示（idle-keep）
+    const actOk1 = await fetch(`${baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 40, y: 35 } }] }),
+    });
+    assert.equal(actOk1.status, 200);
+    assert.equal((await actOk1.json()).ok, true);
+    assert.ok(sentBatches.length > 0);
+    assert.equal(indicator.getState().view.border.visible, true);
+    assert.equal(indicator.getState().view.cursorRing.visible, true);
+
+    // 2. 托盘右键一键禁用 -> status 返回 stopped:true 与 stopReason:'tray_disable'，提示全隐+托盘红点，act 全拒(409)
+    nextMenuCmd = TRAY_MENU_CMD.DISABLE;
+    trayOnEvent({ mouseMsg: TRAY_EVENTS.RBUTTONUP });
+
+    const stTray = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stTray.stopped, true);
+    assert.equal(stTray.stopReason, STOP_REASONS.TRAY);
+    assert.equal(indicator.getState().state, 'stopped');
+    assert.equal(indicator.getState().view.border.visible, false);
+    assert.equal(indicator.getState().view.cursorRing.visible, false);
+    assert.equal(indicator.getState().view.controllerBadge.visible, false);
+    assert.equal(indicator.getState().view.banner.visible, false);
+    assert.equal(indicator.getState().view.tray.tone, 'stopped');
+    assert.deepEqual(indicator.getState().view.tray.colorRgb, INDICATOR_COLORS.stopped);
+
+    const batchesBeforeReject = sentBatches.length;
+    const actDenied1 = await fetch(`${baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 40, y: 35 } }] }),
+    });
+    assert.equal(actDenied1.status, 409);
+    const deniedBody1 = await actDenied1.json();
+    assert.equal(deniedBody1.ok, false);
+    assert.equal(deniedBody1.stopped, true);
+    assert.equal(deniedBody1.stopReason, STOP_REASONS.TRAY);
+    assert.equal(sentBatches.length, batchesBeforeReject, '禁用期间 act 必须零步执行');
+
+    // 3. 托盘右键一键启用 -> 恢复正常，status stopReason 为 null，act 再次返回 200
+    nextMenuCmd = TRAY_MENU_CMD.ENABLE;
+    trayOnEvent({ mouseMsg: TRAY_EVENTS.RBUTTONUP });
+
+    const stEnabled = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stEnabled.stopped, false);
+    assert.equal(stEnabled.stopReason, null);
+    assert.equal(indicator.getState().state, 'idle');
+    assert.deepEqual(indicator.getState().view.tray.colorRgb, INDICATOR_COLORS.idle);
+
+    const actOk2 = await fetch(`${baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 40, y: 35 } }] }),
+    });
+    assert.equal(actOk2.status, 200);
+    assert.equal((await actOk2.json()).ok, true);
+    assert.ok(sentBatches.length > batchesBeforeReject);
+
+    // 4. Ctrl+Alt+Esc 全局热键触发急停（stub）-> status 返回 hotkey_emergency_stop，提示全隐+红点，act 拒绝(409)
+    assert.equal(typeof hotkeyOnTrigger, 'function');
+    hotkeyOnTrigger();
+
+    const stHotkey = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stHotkey.stopped, true);
+    assert.equal(stHotkey.stopReason, STOP_REASONS.HOTKEY);
+    assert.equal(indicator.getState().state, 'stopped');
+    assert.equal(indicator.getState().view.border.visible, false);
+    assert.equal(indicator.getState().view.cursorRing.visible, false);
+    assert.equal(indicator.getState().view.tray.tone, 'stopped');
+
+    const batchesBeforeHotkeyReject = sentBatches.length;
+    const actDenied2 = await fetch(`${baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 40, y: 35 } }] }),
+    });
+    assert.equal(actDenied2.status, 409);
+    const deniedBody2 = await actDenied2.json();
+    assert.equal(deniedBody2.stopped, true);
+    assert.equal(deniedBody2.stopReason, STOP_REASONS.HOTKEY);
+    assert.equal(sentBatches.length, batchesBeforeHotkeyReject);
+
+    // 5. /v1/resume 恢复正常 -> status stopReason 为 null，act 恢复执行
+    const resumeRes = await fetch(`${baseUrl}/v1/resume`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    assert.equal(resumeRes.status, 200);
+
+    const stResumed = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stResumed.stopped, false);
+    assert.equal(stResumed.stopReason, null);
+
+    const actOk3 = await fetch(`${baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 40, y: 35 } }] }),
+    });
+    assert.equal(actOk3.status, 200);
+    assert.equal((await actOk3.json()).ok, true);
+    assert.ok(sentBatches.length > batchesBeforeHotkeyReject);
+
+    // 6. 托盘左键双击切换禁用 / 启用
+    trayOnEvent({ mouseMsg: TRAY_EVENTS.LBUTTONDBLCLK });
+    const stDblDisable = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stDblDisable.stopped, true);
+    assert.equal(stDblDisable.stopReason, STOP_REASONS.TRAY);
+
+    trayOnEvent({ mouseMsg: TRAY_EVENTS.LBUTTONDBLCLK });
+    const stDblEnable = await (await fetch(`${baseUrl}/v1/status`, { headers })).json();
+    assert.equal(stDblEnable.stopped, false);
+    assert.equal(stDblEnable.stopReason, null);
+  } finally {
+    safety.unregisterEmergencyHotKey();
+    indicator.dispose();
+    await new Promise((r) => server.close(r));
   }
 });

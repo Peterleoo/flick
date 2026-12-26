@@ -271,6 +271,67 @@ function parseFontSize(raw, fallback = DEFAULT_DRAW_FONT_SIZE) {
   return Math.max(MIN_DRAW_FONT_SIZE, Math.min(MAX_DRAW_FONT_SIZE, Math.round(raw)));
 }
 
+function parseOptionalDrawColor(raw, { treatNullAsNone = true } = {}) {
+  if (raw === undefined) {
+    return { state: 'unset' };
+  }
+  if (raw === false) {
+    return { state: 'none' };
+  }
+  if (raw === null) {
+    return { state: treatNullAsNone ? 'none' : 'unset' };
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) {
+      return { state: treatNullAsNone ? 'none' : 'unset' };
+    }
+    if (trimmed === 'none') {
+      return { state: 'none' };
+    }
+  }
+  const parsed = parseDrawColor(raw);
+  return { state: 'color', colorRgb: parsed.colorRgb, alpha: parsed.alpha };
+}
+
+function resolveShapeFillAndStroke(shape, index, defaults = {}) {
+  const shapeFill = parseOptionalDrawColor(shape.fill, { treatNullAsNone: true });
+  let fillColor = null;
+  if (shapeFill.state === 'color') {
+    fillColor = { colorRgb: shapeFill.colorRgb, alpha: shapeFill.alpha };
+  } else if (shapeFill.state === 'unset' && defaults.fillColor) {
+    fillColor = defaults.fillColor;
+  }
+
+  const hasShapeStroke = shape.stroke !== undefined;
+  const shapeStroke = parseOptionalDrawColor(hasShapeStroke ? shape.stroke : shape.color, {
+    treatNullAsNone: hasShapeStroke,
+  });
+
+  let strokeColor = null;
+  if (shapeStroke.state === 'color') {
+    strokeColor = { colorRgb: shapeStroke.colorRgb, alpha: shapeStroke.alpha };
+  } else if (shapeStroke.state === 'unset') {
+    if (defaults.strokeExplicit) {
+      strokeColor = defaults.strokeColor ?? null;
+    } else if (!fillColor) {
+      strokeColor = {
+        colorRgb: defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+        alpha: defaults.alpha ?? DEFAULT_DRAW_ALPHA,
+      };
+    }
+  }
+
+  if (!fillColor && !strokeColor) {
+    throw new DrawValidationError(
+      `第 ${index} 个 ${shape.type} 图形至少需要 fill 或 stroke 颜色`,
+      { index }
+    );
+  }
+
+  return { fillColor, strokeColor };
+}
+
 /**
  * 校验并规范化单个标注图形。
  */
@@ -286,10 +347,6 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     });
   }
 
-  const parsedColor = parseDrawColor(shape.color, {
-    fallbackRgb: defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
-    fallbackAlpha: defaults.alpha ?? DEFAULT_DRAW_ALPHA,
-  });
   const strokeWidth = parseStrokeWidth(
     shape.strokeWidth ?? shape.thickness,
     defaults.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH,
@@ -297,6 +354,10 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
   );
 
   if (type === 'text') {
+    const parsedColor = parseDrawColor(shape.color, {
+      fallbackRgb: defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+      fallbackAlpha: defaults.alpha ?? DEFAULT_DRAW_ALPHA,
+    });
     if (!isFiniteNum(shape.x) || !isFiniteNum(shape.y)) {
       throw new DrawValidationError(`第 ${index} 个 text 图形缺少有效 x/y 坐标`, { index });
     }
@@ -329,6 +390,8 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
         { index }
       );
     }
+    const { fillColor, strokeColor } = resolveShapeFillAndStroke(shape, index, defaults);
+    const primaryColor = strokeColor ?? fillColor;
     return {
       type: 'rect',
       x: Math.round(shape.x),
@@ -336,8 +399,12 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       width: Math.round(shape.width),
       height: Math.round(shape.height),
       strokeWidth,
-      colorRgb: parsedColor.colorRgb,
-      alpha: parsedColor.alpha,
+      strokeRgb: strokeColor ? strokeColor.colorRgb : null,
+      strokeAlpha: strokeColor ? strokeColor.alpha : 0,
+      fillRgb: fillColor ? fillColor.colorRgb : null,
+      fillAlpha: fillColor ? fillColor.alpha : 0,
+      colorRgb: primaryColor.colorRgb,
+      alpha: primaryColor.alpha,
     };
   }
 
@@ -353,6 +420,8 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
         { index }
       );
     }
+    const { fillColor, strokeColor } = resolveShapeFillAndStroke(shape, index, defaults);
+    const primaryColor = strokeColor ?? fillColor;
     return {
       type,
       cx: Math.round(shape.cx),
@@ -360,12 +429,23 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       rx: rawRx,
       ry: rawRy,
       strokeWidth,
-      colorRgb: parsedColor.colorRgb,
-      alpha: parsedColor.alpha,
+      strokeRgb: strokeColor ? strokeColor.colorRgb : null,
+      strokeAlpha: strokeColor ? strokeColor.alpha : 0,
+      fillRgb: fillColor ? fillColor.colorRgb : null,
+      fillAlpha: fillColor ? fillColor.alpha : 0,
+      colorRgb: primaryColor.colorRgb,
+      alpha: primaryColor.alpha,
     };
   }
 
   // arrow / line
+  const parsedLineColor = parseDrawColor(
+    shape.stroke !== undefined ? shape.stroke : shape.color,
+    {
+      fallbackRgb: defaults.strokeColor?.colorRgb ?? defaults.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+      fallbackAlpha: defaults.strokeColor?.alpha ?? defaults.alpha ?? DEFAULT_DRAW_ALPHA,
+    }
+  );
   if (
     !isFiniteNum(shape.x1) ||
     !isFiniteNum(shape.y1) ||
@@ -383,8 +463,8 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     x2: Math.round(shape.x2),
     y2: Math.round(shape.y2),
     strokeWidth,
-    colorRgb: parsedColor.colorRgb,
-    alpha: parsedColor.alpha,
+    colorRgb: parsedLineColor.colorRgb,
+    alpha: parsedLineColor.alpha,
   };
 }
 
@@ -416,9 +496,25 @@ export function validateDrawRequest(body) {
     ttlMs = Math.max(1, Math.min(MAX_DRAW_TTL_MS, Math.floor(body.ttlMs)));
   }
 
-  const groupColor = parseDrawColor(body.color, {
-    fallbackRgb: DEFAULT_DRAW_COLOR_RGB,
-    fallbackAlpha: DEFAULT_DRAW_ALPHA,
+  const parsedGroupFill = parseOptionalDrawColor(body.fill, { treatNullAsNone: true });
+  const groupFillColor =
+    parsedGroupFill.state === 'color'
+      ? { colorRgb: parsedGroupFill.colorRgb, alpha: parsedGroupFill.alpha }
+      : null;
+
+  const hasBodyStroke = body.stroke !== undefined;
+  const parsedGroupStroke = parseOptionalDrawColor(hasBodyStroke ? body.stroke : body.color, {
+    treatNullAsNone: hasBodyStroke,
+  });
+  const groupStrokeExplicit = parsedGroupStroke.state !== 'unset';
+  const groupStrokeColor =
+    parsedGroupStroke.state === 'color'
+      ? { colorRgb: parsedGroupStroke.colorRgb, alpha: parsedGroupStroke.alpha }
+      : null;
+
+  const parsedGroupColor = parseDrawColor(body.color, {
+    fallbackRgb: groupStrokeColor?.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+    fallbackAlpha: groupStrokeColor?.alpha ?? DEFAULT_DRAW_ALPHA,
   });
   const groupStrokeWidth = parseStrokeWidth(
     body.strokeWidth ?? body.thickness,
@@ -437,8 +533,11 @@ export function validateDrawRequest(body) {
 
   const shapes = body.shapes.map((s, idx) =>
     normalizeDrawShape(s, idx, {
-      colorRgb: groupColor.colorRgb,
-      alpha: groupColor.alpha,
+      colorRgb: parsedGroupColor.colorRgb,
+      alpha: parsedGroupColor.alpha,
+      strokeColor: groupStrokeColor,
+      strokeExplicit: groupStrokeExplicit,
+      fillColor: groupFillColor,
       strokeWidth: groupStrokeWidth,
     })
   );
@@ -519,8 +618,12 @@ export function estimateTextBox(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
  */
 export function computeShapeBounds(shape) {
   if (!shape || typeof shape !== 'object') return null;
-  const stroke = Number(shape.strokeWidth) || DEFAULT_DRAW_STROKE_WIDTH;
-  const pad = Math.ceil(stroke / 2) + 2;
+  const hasStroke =
+    shape.strokeRgb !== undefined
+      ? Array.isArray(shape.strokeRgb) && (shape.strokeAlpha ?? DEFAULT_DRAW_ALPHA) > 0
+      : true;
+  const stroke = hasStroke ? Number(shape.strokeWidth) || DEFAULT_DRAW_STROKE_WIDTH : 0;
+  const pad = hasStroke ? Math.ceil(stroke / 2) + 2 : 2;
 
   if (shape.type === 'rect') {
     return {
@@ -724,11 +827,60 @@ function blendPixelPremulBGRA(buf, width, height, x, y, cr, cg, cb, srcAlpha) {
   buf[off + 3] = a;
 }
 
+function getShapePaintChannels(shape) {
+  const fillRgb = Array.isArray(shape.fillRgb) ? shape.fillRgb : null;
+  const fillAlpha = fillRgb !== null ? (shape.fillAlpha ?? DEFAULT_DRAW_ALPHA) : 0;
+  const hasFill = fillRgb !== null && fillAlpha > 0;
+
+  const strokeRgb =
+    shape.strokeRgb !== undefined
+      ? Array.isArray(shape.strokeRgb)
+        ? shape.strokeRgb
+        : null
+      : Array.isArray(shape.colorRgb)
+        ? shape.colorRgb
+        : null;
+  const strokeAlpha =
+    strokeRgb !== null
+      ? shape.strokeRgb !== undefined
+        ? (shape.strokeAlpha ?? DEFAULT_DRAW_ALPHA)
+        : (shape.alpha ?? DEFAULT_DRAW_ALPHA)
+      : 0;
+  const hasStroke = strokeRgb !== null && strokeAlpha > 0;
+
+  return { fillRgb, fillAlpha, hasFill, strokeRgb, strokeAlpha, hasStroke };
+}
+
 function drawRectOnBuffer(buf, width, height, shape, ox, oy) {
   const lx = shape.x - ox;
   const ly = shape.y - oy;
   const rw = shape.width;
   const rh = shape.height;
+  const { fillRgb, fillAlpha, hasFill, strokeRgb, strokeAlpha, hasStroke } =
+    getShapePaintChannels(shape);
+
+  // 1. 实心填充（先于描边绘制，确保描边清晰叠在填充之上）
+  if (hasFill) {
+    const fx0 = Math.max(0, Math.floor(lx));
+    const fx1 = Math.min(width - 1, Math.ceil(lx + rw) - 1);
+    const fy0 = Math.max(0, Math.floor(ly));
+    const fy1 = Math.min(height - 1, Math.ceil(ly + rh) - 1);
+    if (fx0 <= fx1 && fy0 <= fy1) {
+      const fr = fillRgb[0] / 255;
+      const fg = fillRgb[1] / 255;
+      const fb = fillRgb[2] / 255;
+      const fa = fillAlpha / 255;
+      for (let y = fy0; y <= fy1; y++) {
+        for (let x = fx0; x <= fx1; x++) {
+          blendPixelPremulBGRA(buf, width, height, x, y, fr, fg, fb, fa);
+        }
+      }
+    }
+  }
+
+  // 2. 描边
+  if (!hasStroke) return;
+
   const half = (shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH) / 2;
   const pad = Math.ceil(half) + 1;
 
@@ -742,10 +894,10 @@ function drawRectOnBuffer(buf, width, height, shape, ox, oy) {
   const cy = ly + rh / 2;
   const hw = rw / 2;
   const hh = rh / 2;
-  const cr = shape.colorRgb[0] / 255;
-  const cg = shape.colorRgb[1] / 255;
-  const cb = shape.colorRgb[2] / 255;
-  const baseA = (shape.alpha ?? DEFAULT_DRAW_ALPHA) / 255;
+  const cr = strokeRgb[0] / 255;
+  const cg = strokeRgb[1] / 255;
+  const cb = strokeRgb[2] / 255;
+  const baseA = strokeAlpha / 255;
 
   const innerX0 = Math.ceil(lx + pad);
   const innerX1 = Math.floor(lx + rw - pad);
@@ -784,6 +936,56 @@ function drawEllipseOnBuffer(buf, width, height, shape, ox, oy) {
   const cy = shape.cy - oy;
   const rx = shape.rx;
   const ry = shape.ry;
+  const isCircle = Math.abs(rx - ry) < 1e-6;
+  const { fillRgb, fillAlpha, hasFill, strokeRgb, strokeAlpha, hasStroke } =
+    getShapePaintChannels(shape);
+
+  // 1. 实心填充（含边缘 1px 抗锯齿，内部完全实心）
+  if (hasFill) {
+    const fillPad = 1.5;
+    const fy0 = Math.max(0, Math.floor(cy - ry - fillPad));
+    const fy1 = Math.min(height - 1, Math.ceil(cy + ry + fillPad));
+    if (fy0 <= fy1) {
+      const fr = fillRgb[0] / 255;
+      const fg = fillRgb[1] / 255;
+      const fb = fillRgb[2] / 255;
+      const fa = fillAlpha / 255;
+      const fillOuterRx = rx + fillPad;
+      const fillOuterRy = ry + fillPad;
+
+      for (let y = fy0; y <= fy1; y++) {
+        const dy = y + 0.5 - cy;
+        const outerRatio = dy / fillOuterRy;
+        if (Math.abs(outerRatio) >= 1) continue;
+        const outerSpan = fillOuterRx * Math.sqrt(1 - outerRatio * outerRatio);
+        const sx = Math.max(0, Math.floor(cx - outerSpan - 1));
+        const ex = Math.min(width - 1, Math.ceil(cx + outerSpan + 1));
+        if (sx > ex) continue;
+
+        for (let x = sx; x <= ex; x++) {
+          const dx = x + 0.5 - cx;
+          let sdf;
+          if (isCircle) {
+            sdf = Math.hypot(dx, dy) - rx;
+          } else {
+            const nx = dx / rx;
+            const ny = dy / ry;
+            const f = nx * nx + ny * ny - 1;
+            const gLen = Math.hypot((2 * nx) / rx, (2 * ny) / ry);
+            sdf = gLen > 1e-6 ? f / gLen : -Math.min(rx, ry);
+          }
+          const cov = Math.max(0, Math.min(1, 0.5 - sdf));
+          if (cov > 0) {
+            blendPixelPremulBGRA(buf, width, height, x, y, fr, fg, fb, cov * fa);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. 描边
+  if (!hasStroke) return;
+
   const half = (shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH) / 2;
   const pad = half + 1.5;
 
@@ -791,11 +993,10 @@ function drawEllipseOnBuffer(buf, width, height, shape, ox, oy) {
   const y1 = Math.min(height - 1, Math.ceil(cy + ry + pad));
   if (y0 > y1) return;
 
-  const cr = shape.colorRgb[0] / 255;
-  const cg = shape.colorRgb[1] / 255;
-  const cb = shape.colorRgb[2] / 255;
-  const baseA = (shape.alpha ?? DEFAULT_DRAW_ALPHA) / 255;
-  const isCircle = Math.abs(rx - ry) < 1e-6;
+  const cr = strokeRgb[0] / 255;
+  const cg = strokeRgb[1] / 255;
+  const cb = strokeRgb[2] / 255;
+  const baseA = strokeAlpha / 255;
   const outerRx = rx + pad;
   const outerRy = ry + pad;
   const innerRx = rx - pad;

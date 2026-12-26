@@ -94,6 +94,7 @@ async function main() {
     port: config.port,
   });
   safety.startEscPolling(50);
+  const hotkeyRes = safety.registerEmergencyHotKey();
 
   // 控制台仅打印一次配对信息；token 绝不写入日志文件
   console.log(`[desktop-hand] daemon v${config.version} 已启动 (DPI: ${dpi.mode})`);
@@ -102,6 +103,13 @@ async function main() {
   console.log(`[desktop-hand] 配对 Token: ${token}`);
   console.log(`[desktop-hand] 动作日志: ${config.logFile}`);
   console.log(`[desktop-hand] 被控提示空闲保持: ${config.indicatorIdleTimeoutMs}ms`);
+  if (hotkeyRes.ok) {
+    console.log('[desktop-hand] 全局急停热键: Ctrl+Alt+Esc（与 Esc 单键、托盘禁用、/v1/stop 并列）');
+  } else {
+    console.warn(
+      `[desktop-hand] 全局急停热键 Ctrl+Alt+Esc 注册失败（${hotkeyRes.error}），Esc 单键、托盘禁用与 /v1/stop 仍正常可用`
+    );
+  }
   if (config.sensitivePatterns.length > 0) {
     console.log(`[desktop-hand] 追加敏感窗口规则数: ${config.sensitivePatterns.length}`);
   }
@@ -116,6 +124,7 @@ async function main() {
 
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
+    safety.unregisterEmergencyHotKey();
     safety.stopEscPolling();
     drawManager.dispose();
     indicator.dispose();
@@ -127,6 +136,7 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('exit', () => {
+    safety.unregisterEmergencyHotKey();
     drawManager.dispose();
     indicator.dispose();
   });
