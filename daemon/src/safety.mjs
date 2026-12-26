@@ -443,6 +443,7 @@ export class SafetyManager {
     logFile = null,
     logSink = null,
     indicator = null,
+    drawManager = null,
     syntheticGraceMs = 400,
     userIdleThresholdMs = 1500,
     approvalTtlMs = DEFAULT_APPROVAL_TTL_MS,
@@ -453,6 +454,7 @@ export class SafetyManager {
     this.logFile = logFile;
     this.logSink = logSink;
     this.indicator = indicator;
+    this.drawManager = drawManager;
     this.syntheticGraceMs = syntheticGraceMs;
     this.userIdleThresholdMs = userIdleThresholdMs;
     this.approvalTtlMs =
@@ -476,6 +478,10 @@ export class SafetyManager {
 
   setObserver(observer) {
     this.observer = observer;
+  }
+
+  setDrawManager(drawManager) {
+    this.drawManager = drawManager;
   }
 
   isStopped() {
@@ -630,6 +636,7 @@ export class SafetyManager {
       reason,
       clearedPending: cleared,
     });
+    this.drawManager?.clear?.({ reason });
     this.indicator?.setState('stopped');
     return { stopped: true, clearedPending: cleared };
   }

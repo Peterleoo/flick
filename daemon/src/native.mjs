@@ -911,6 +911,121 @@ function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, padding
 }
 
 /**
+ * Windows GDI 标注文字掩码栅格化（支持中英文与任意字号，供 renderDrawOverlay 使用）。
+ */
+function rasterizeDrawTextMaskGDI(
+  api,
+  screenDC,
+  { text, fontSize = 18, maxWidth = 1024, maxHeight = 512 }
+) {
+  const cleanText = typeof text === 'string' ? text : '';
+  if (!cleanText || maxWidth < 4 || maxHeight < 4) return null;
+
+  const fontPx = Math.max(8, Math.min(128, Math.round(Number(fontSize) || 18)));
+  let textDC = 0;
+  let hBitmap = 0;
+  let oldBmp = 0;
+  let hFont = 0;
+  let oldFont = 0;
+  let blackBrush = 0;
+
+  try {
+    textDC = api.gdi32.CreateCompatibleDC(screenDC);
+    if (!textDC) return null;
+
+    const families = ['Microsoft YaHei UI', 'Segoe UI'];
+    for (const family of families) {
+      const f = Number(
+        api.gdi32.CreateFontW(
+          -fontPx,
+          0,
+          0,
+          0,
+          FW_SEMIBOLD,
+          0,
+          0,
+          0,
+          DEFAULT_CHARSET,
+          OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS,
+          ANTIALIASED_QUALITY,
+          DEFAULT_PITCH | FF_SWISS,
+          family
+        )
+      );
+      if (f) {
+        hFont = f;
+        break;
+      }
+    }
+    if (!hFont) return null;
+    oldFont = api.gdi32.SelectObject(textDC, hFont);
+
+    const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
+    api.user32.DrawTextW(textDC, cleanText, -1, measureRect, DT_CALCRECT | DT_NOPREFIX);
+    const w = Math.max(1, Math.min(Math.floor(maxWidth), measureRect.right - measureRect.left + 4));
+    const h = Math.max(1, Math.min(Math.floor(maxHeight), measureRect.bottom - measureRect.top + 4));
+
+    hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
+    if (!hBitmap) return null;
+    oldBmp = api.gdi32.SelectObject(textDC, hBitmap);
+
+    blackBrush = api.gdi32.CreateSolidBrush(0x00000000);
+    if (!blackBrush) return null;
+    api.user32.FillRect(textDC, { left: 0, top: 0, right: w, bottom: h }, blackBrush);
+
+    api.gdi32.SetBkMode(textDC, TRANSPARENT);
+    api.gdi32.SetTextColor(textDC, rgbToColorRef([255, 255, 255]));
+    api.user32.DrawTextW(
+      textDC,
+      cleanText,
+      -1,
+      { left: 0, top: 0, right: w, bottom: h },
+      DT_LEFT | DT_NOPREFIX
+    );
+
+    if (oldFont) {
+      api.gdi32.SelectObject(textDC, oldFont);
+      oldFont = 0;
+    }
+    if (oldBmp) {
+      api.gdi32.SelectObject(textDC, oldBmp);
+      oldBmp = 0;
+    }
+
+    const bmiHeader = {
+      biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+      biWidth: w,
+      biHeight: -h,
+      biPlanes: 1,
+      biBitCount: 32,
+      biCompression: BI_RGB,
+      biSizeImage: w * h * 4,
+      biXPelsPerMeter: 0,
+      biYPelsPerMeter: 0,
+      biClrUsed: 0,
+      biClrImportant: 0,
+    };
+    const rawBgra = Buffer.alloc(w * h * 4);
+    const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, h, rawBgra, bmiHeader, DIB_RGB_COLORS);
+    if (lines === 0) return null;
+
+    return {
+      width: w,
+      height: h,
+      mask: extractTextMaskFromBGRA(rawBgra, w, h),
+    };
+  } finally {
+    if (blackBrush) api.gdi32.DeleteObject(blackBrush);
+    if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
+    if (hFont) api.gdi32.DeleteObject(hFont);
+    if (oldBmp && textDC) api.gdi32.SelectObject(textDC, oldBmp);
+    if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+    if (textDC) api.gdi32.DeleteDC(textDC);
+  }
+}
+
+/**
  * 纯函数：生成透明底抗锯齿彩色圆环 + 环内白色居中四角星芒小图标（带柔和暗色描边防浅色桌面融合）的 32bpp 预乘 Alpha BGRA 像素缓冲区
  * （供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
  */
@@ -1981,6 +2096,101 @@ export function createNative() {
           ULW_ALPHA
         );
         if (!ok) throw new Error('UpdateLayeredWindow 绘制控制者名牌失败');
+
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        return true;
+      } finally {
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    /**
+     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底屏幕标注 overlay（click-through、不抢焦点）。
+     */
+    renderDrawOverlay(hwnd, { x = 0, y = 0, width, height, pixels = null, renderPixels = null } = {}) {
+      const api = getApi();
+      const w = Math.floor(width ?? 0);
+      const h = Math.floor(height ?? 0);
+      const px = Math.floor(x);
+      const py = Math.floor(y);
+      if (!hwnd || w <= 0 || h <= 0) {
+        if (hwnd) api.user32.ShowWindow(hwnd, SW_HIDE);
+        return false;
+      }
+
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      try {
+        const textRasterizer = (text, opts = {}) =>
+          rasterizeDrawTextMaskGDI(api, screenDC, { text, ...opts });
+        const pixelBuf =
+          pixels ?? (typeof renderPixels === 'function' ? renderPixels(textRasterizer) : null);
+        if (!pixelBuf || pixelBuf.length < w * h * 4) {
+          api.user32.ShowWindow(hwnd, SW_HIDE);
+          return false;
+        }
+
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+
+        const bmi = {
+          bmiHeader: {
+            biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+            biWidth: w,
+            biHeight: -h, // top-down 32bpp 预乘 BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: w * h * 4,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+          },
+          bmiColors: [0],
+        };
+
+        const bitsOut = [0];
+        hBitmap = api.gdi32.CreateDIBSection(screenDC, bmi, DIB_RGB_COLORS, bitsOut, 0, 0);
+        if (!hBitmap) throw new Error('CreateDIBSection 创建标注位图失败');
+
+        const copied = api.gdi32.SetDIBits(screenDC, hBitmap, 0, h, pixelBuf, bmi, DIB_RGB_COLORS);
+        if (copied === 0) throw new Error('SetDIBits 写入标注像素失败');
+
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: 255,
+          AlphaFormat: AC_SRC_ALPHA,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: px, y: py },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制屏幕标注失败');
 
         api.user32.SetWindowPos(
           hwnd,

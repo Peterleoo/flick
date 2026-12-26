@@ -280,6 +280,76 @@ export const TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
+  {
+    name: 'flick_draw',
+    description:
+      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height)、circle/ellipse(cx,cy,rx,ry)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)，颜色/粗细可调默认蓝色；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时自动清除全部标注。审计日志只记图形类型/坐标/文字长度，不记原文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['draw', 'clear'],
+          description: '操作类型：draw 绘制标注（默认）；clear 清除标注（按 id 或全清）。',
+        },
+        id: {
+          type: 'string',
+          description: '标注组 ID：draw 时可选（省略自动生成，同 ID 覆盖并重置 TTL）；clear 时传则仅清该组，省略则清全部。',
+        },
+        ttlMs: {
+          type: 'number',
+          minimum: 1,
+          maximum: 60000,
+          description: '标注自动消失时长（毫秒，默认 5000，上限 60000）。仅 op="draw" 时有效。',
+        },
+        color: {
+          type: 'string',
+          description: '整组默认颜色（如 "#2563eb"、"red"，默认蓝色）。仅 op="draw" 时有效。',
+        },
+        strokeWidth: {
+          type: 'number',
+          minimum: 1,
+          maximum: 64,
+          description: '整组默认线条粗细（像素，默认 3）。仅 op="draw" 时有效。',
+        },
+        shapes: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 100,
+          description: '要绘制的图形数组（op="draw" 时必填，坐标均为屏幕绝对坐标）。',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['text', 'rect', 'circle', 'ellipse', 'arrow', 'line'],
+                description: '图形类型。',
+              },
+              x: { type: 'number', description: 'text/rect 左上角屏幕 X 坐标。' },
+              y: { type: 'number', description: 'text/rect 左上角屏幕 Y 坐标。' },
+              width: { type: 'number', description: 'rect 宽度（像素）。' },
+              height: { type: 'number', description: 'rect 高度（像素）。' },
+              text: { type: 'string', description: 'text 标注文字内容（日志仅记长度，不记原文）。' },
+              fontSize: { type: 'number', description: 'text 字号（默认 18）。' },
+              cx: { type: 'number', description: 'circle/ellipse 中心屏幕 X 坐标。' },
+              cy: { type: 'number', description: 'circle/ellipse 中心屏幕 Y 坐标。' },
+              r: { type: 'number', description: 'circle 半径（可选，等同 rx=ry=r）。' },
+              rx: { type: 'number', description: 'circle/ellipse 水平半径。' },
+              ry: { type: 'number', description: 'circle/ellipse 垂直半径。' },
+              x1: { type: 'number', description: 'arrow/line 起点屏幕 X 坐标。' },
+              y1: { type: 'number', description: 'arrow/line 起点屏幕 Y 坐标。' },
+              x2: { type: 'number', description: 'arrow/line 终点屏幕 X 坐标。' },
+              y2: { type: 'number', description: 'arrow/line 终点屏幕 Y 坐标。' },
+              color: { type: 'string', description: '图形颜色（覆盖组默认色，默认蓝色）。' },
+              strokeWidth: { type: 'number', description: '线条粗细（像素，覆盖组默认粗细）。' },
+            },
+            required: ['type'],
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ]);
 
 /**
@@ -734,6 +804,38 @@ export function createMcpHandler({
 
     async flick_resume() {
       const resp = await callDaemon('POST', '/v1/resume', {});
+      if (resp.statusCode >= 200 && resp.statusCode < 300) {
+        return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+      }
+      return formatDaemonErrorResult(resp);
+    },
+
+    async flick_draw(args) {
+      const op = args.op ?? 'draw';
+      if (op !== 'draw' && op !== 'clear') {
+        return makeTextResult('参数错误：op 必须为 draw 或 clear。', true);
+      }
+
+      if (op === 'clear') {
+        const body = {};
+        if (args.id !== undefined) body.id = args.id;
+        const resp = await callDaemon('POST', '/v1/draw/clear', body);
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+        }
+        return formatDaemonErrorResult(resp);
+      }
+
+      if (!Array.isArray(args.shapes) || args.shapes.length === 0) {
+        return makeTextResult('参数错误：op 为 draw 时 shapes 必须为非空数组。', true);
+      }
+      const body = { shapes: args.shapes };
+      if (args.id !== undefined) body.id = args.id;
+      if (args.ttlMs !== undefined) body.ttlMs = args.ttlMs;
+      if (args.color !== undefined) body.color = args.color;
+      if (args.strokeWidth !== undefined) body.strokeWidth = args.strokeWidth;
+
+      const resp = await callDaemon('POST', '/v1/draw', body);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
       }

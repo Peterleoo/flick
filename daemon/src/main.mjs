@@ -10,6 +10,7 @@ import { createInjector } from './inject.mjs';
 import { createActRunner } from './act.mjs';
 import { createWindowManager } from './window.mjs';
 import { createIndicator } from './indicator.mjs';
+import { createDrawManager } from './draw.mjs';
 import { createDaemonServer, listenDaemonServer } from './server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -68,6 +69,11 @@ async function main() {
     observer,
     appAllowlist: config.appAllowlist,
   });
+  const drawManager = createDrawManager({
+    native,
+    indicator,
+    safety,
+  });
 
   // 4. 启动 HTTP 服务与 Esc 急停轮询
   const server = createDaemonServer({
@@ -79,6 +85,7 @@ async function main() {
     observer,
     actRunner,
     windowManager,
+    drawManager,
     indicator,
   });
 
@@ -110,6 +117,7 @@ async function main() {
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
     safety.stopEscPolling();
+    drawManager.dispose();
     indicator.dispose();
     server.close(() => {
       process.exit(0);
@@ -118,7 +126,10 @@ async function main() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('exit', () => indicator.dispose());
+  process.on('exit', () => {
+    drawManager.dispose();
+    indicator.dispose();
+  });
 }
 
 main().catch((err) => {

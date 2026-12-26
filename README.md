@@ -17,7 +17,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
+API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
 
 ## 安装
 
@@ -47,6 +47,68 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - 一旦检测到用户手动动鼠标或键盘，在 `<300ms` 内立即切入 `yielding` 并隐藏全部被控提示（四周框、圆环、名牌、浮窗全隐，不留浅蓝/灰色残影），托盘保留并切空闲绿；
   - `yielding` 期间（用户仍在操作）`POST /v1/act` 继续返回 `busy: true` 且零步执行、不闪烁重现提示；用户停手达到空闲阈值后**不自动重现**，直至下一次 agent 发起 `act` 或 `observe` 时才重新显示。
 - **配置空闲保持时长**：通过环境变量 `DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS` 或启动参数 `--indicator-idle-timeout-ms <ms>` 配置（默认 `30000`，设为 `0` 关闭 `idle-keep` 执行完立即隐藏）。
+
+## 屏幕标注（`flick_draw`）
+
+复用被控提示的透明分层 overlay 窗口（`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全 click-through、不抢焦点），支持在屏幕绝对坐标上叠加可视化标注：
+
+- **支持图形（`shapes` 数组）**：
+  - `text`：`{ type: "text", x, y, text, fontSize?, color? }`（默认字号 18）
+  - `rect`：`{ type: "rect", x, y, width, height, color?, strokeWidth? }`
+  - `circle` / `ellipse`：`{ type: "circle" | "ellipse", cx, cy, rx, ry, color?, strokeWidth? }`（`circle` 亦支持传 `r`）
+  - `arrow`：`{ type: "arrow", x1, y1, x2, y2, color?, strokeWidth? }`
+  - `line`：`{ type: "line", x1, y1, x2, y2, color?, strokeWidth? }`
+  - 坐标均为**屏幕绝对坐标**；颜色（`color`）与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色（`#2563eb`）、线宽 `3px`。
+- **分组、自动消失与数量上限**：
+  - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
+  - `POST /v1/draw/clear` 支持按 `id` 清除单组，或不传 `id` 清空全部标注；
+  - **同时最多保留 20 组标注，超限时自动淘汰最旧的一组**（响应 `evictedIds` 返回被淘汰的 ID）。
+- **退让、急停与审计脱敏**：
+  - 用户介入退让（`yielding`）时，屏幕标注与四周框、圆环、控制者名牌一起全部消失；
+  - 按物理 `Esc` 急停或调用 `/v1/stop` 时立即清除全部标注；
+  - 身份头 `X-Flick-Controller` 照常透传；动作日志**只记录图形类型、坐标与 `text` 文字长度，绝不记录原文**。
+- **用法示例**：
+  - MCP（`flick_draw`）：
+    ```json
+    {
+      "op": "draw",
+      "id": "hint_submit",
+      "ttlMs": 8000,
+      "shapes": [
+        { "type": "rect", "x": 420, "y": 280, "width": 160, "height": 44, "color": "#2563eb", "strokeWidth": 3 },
+        { "type": "arrow", "x1": 340, "y1": 240, "x2": 420, "y2": 280 },
+        { "type": "text", "x": 420, "y": 252, "text": "点击确认按钮", "fontSize": 18 }
+      ]
+    }
+    ```
+    清除单组或全部：`{ "op": "clear", "id": "hint_submit" }` 或 `{ "op": "clear" }`。
+  - Python helper（`helper/desktop_hand.py`）：
+    ```python
+    import desktop_hand as dh
+
+    res = dh.draw(
+        [
+            {"type": "rect", "x": 420, "y": 280, "width": 160, "height": 44},
+            {"type": "circle", "cx": 500, "cy": 302, "rx": 24, "ry": 24, "color": "#ef4444"},
+            {"type": "text", "x": 420, "y": 252, "text": "目标区域", "fontSize": 18},
+        ],
+        id="hint_submit",
+        ttl_ms=8000,
+    )
+    dh.clear_draw(id="hint_submit")  # 或 dh.clear_draw() 清空全部
+    ```
+  - HTTP API（curl）：
+    ```bash
+    curl -sS -X POST http://127.0.0.1:17891/v1/draw \
+      -H "Authorization: Bearer $FLICK_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"id":"demo","ttlMs":5000,"shapes":[{"type":"rect","x":100,"y":100,"width":200,"height":80}]}'
+
+    curl -sS -X POST http://127.0.0.1:17891/v1/draw/clear \
+      -H "Authorization: Bearer $FLICK_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"id":"demo"}'
+    ```
 
 ## 安全闸
 

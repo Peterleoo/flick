@@ -303,6 +303,37 @@ class _MockDaemonServer:
                     self._send_json(200, {"ok": True, "stopped": False})
                     return
 
+                if method == "POST" and self.path == "/v1/draw":
+                    shapes = (parsed_body or {}).get("shapes") or []
+                    gid = (parsed_body or {}).get("id") or "drw_mock_1"
+                    ttl = (parsed_body or {}).get("ttlMs") or 5000
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "id": gid,
+                            "ttlMs": min(60000, int(ttl)),
+                            "expiresAt": "2026-12-26T08:45:00.000Z",
+                            "shapeCount": len(shapes),
+                            "activeCount": 1,
+                            "evictedIds": [],
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/draw/clear":
+                    gid = (parsed_body or {}).get("id")
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "cleared": 1,
+                            "clearedIds": [gid] if gid else ["drw_mock_1"],
+                            "activeCount": 0,
+                        },
+                    )
+                    return
+
                 self._send_json(404, {"ok": False, "error": "not_found"})
 
             def do_GET(self):
@@ -659,6 +690,68 @@ class DesktopHandClientTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLICK_CONTROLLER": "CustomBot"}):
             dh.observe(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
             self.assertEqual(self.mock_srv.requests[-1]["controller"], "custombot")
+
+    def test_draw_and_clear_draw(self):
+        """验证 draw() 与 clear_draw() 路径、请求体字段、身份头及客户端/模块级调用。"""
+        shapes = [
+            {"type": "rect", "x": 100, "y": 100, "width": 200, "height": 80},
+            {"type": "text", "x": 100, "y": 72, "text": "点击这里", "fontSize": 18, "color": "#2563eb"},
+            {"type": "arrow", "x1": 50, "y1": 50, "x2": 100, "y2": 100},
+        ]
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        res = client.draw(
+            shapes,
+            id="hint_1",
+            ttl_ms=8000,
+            color="#ef4444",
+            stroke_width=4,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["id"], "hint_1")
+        self.assertEqual(res["shapeCount"], 3)
+
+        draw_req = self.mock_srv.requests[-1]
+        self.assertEqual((draw_req["method"], draw_req["path"]), ("POST", "/v1/draw"))
+        self.assertEqual(draw_req["authorization"], f"Bearer {EXPECTED_TOKEN}")
+        self.assertEqual(draw_req["controller"], "muse")
+        self.assertEqual(
+            draw_req["body"],
+            {
+                "shapes": shapes,
+                "id": "hint_1",
+                "ttlMs": 8000,
+                "color": "#ef4444",
+                "strokeWidth": 4,
+            },
+        )
+
+        # 按 id 清除
+        clr_one = client.clear_draw(id="hint_1")
+        self.assertTrue(clr_one["ok"])
+        self.assertEqual(clr_one["clearedIds"], ["hint_1"])
+        clr_req = self.mock_srv.requests[-1]
+        self.assertEqual((clr_req["method"], clr_req["path"]), ("POST", "/v1/draw/clear"))
+        self.assertEqual(clr_req["body"], {"id": "hint_1"})
+        self.assertEqual(clr_req["controller"], "muse")
+
+        # 模块级 draw / clear_draw（全清 + 自定义身份头）
+        mod_draw = dh.draw(
+            [{"type": "circle", "cx": 200, "cy": 200, "rx": 30, "ry": 30}],
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+            controller="antigravity",
+        )
+        self.assertTrue(mod_draw["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
+
+        mod_clr = dh.clear_draw(
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+            controller="antigravity",
+        )
+        self.assertTrue(mod_clr["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["body"], {})
+        self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
 
     def test_cli_outputs_utf8_json(self):
         """验证 CLI status / observe / window-list 输出 ensure_ascii=False 的合法 JSON。"""

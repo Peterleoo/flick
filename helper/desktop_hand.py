@@ -354,6 +354,24 @@ class DesktopHandClient:
             body["args"] = args
         return self._request("POST", "/v1/window", body)
 
+    def draw(self, shapes, id=None, ttl_ms=None, color=None, stroke_width=None):
+        """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。"""
+        body = {"shapes": shapes}
+        if id is not None:
+            body["id"] = id
+        if ttl_ms is not None:
+            body["ttlMs"] = ttl_ms
+        if color is not None:
+            body["color"] = color
+        if stroke_width is not None:
+            body["strokeWidth"] = stroke_width
+        return self._request("POST", "/v1/draw", body)
+
+    def clear_draw(self, id=None):
+        """清除屏幕标注：传 id 仅清该组，省略则清全部。"""
+        body = {} if id is None else {"id": id}
+        return self._request("POST", "/v1/draw/clear", body)
+
     def stop(self, clear=None):
         """触发急停，中止执行并置 stopped 状态。"""
         body = {} if clear is None else {"clear": bool(clear)}
@@ -469,6 +487,54 @@ def window(
         timeout=timeout,
         controller=controller,
     ).window(op=op, target=target, path=path, args=args)
+
+
+def draw(
+    shapes,
+    id=None,
+    ttl_ms=None,
+    color=None,
+    stroke_width=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+    controller=None,
+):
+    """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。"""
+    return DesktopHandClient(
+        base_url=base_url,
+        token=token,
+        token_file=token_file,
+        timeout=timeout,
+        controller=controller,
+    ).draw(
+        shapes=shapes,
+        id=id,
+        ttl_ms=ttl_ms,
+        color=color,
+        stroke_width=stroke_width,
+    )
+
+
+def clear_draw(
+    id=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+    controller=None,
+):
+    """清除屏幕标注：传 id 仅清该组，省略则清全部。"""
+    return DesktopHandClient(
+        base_url=base_url,
+        token=token,
+        token_file=token_file,
+        timeout=timeout,
+        controller=controller,
+    ).clear_draw(id=id)
 
 
 def stop(

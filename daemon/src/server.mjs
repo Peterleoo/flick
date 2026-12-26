@@ -60,6 +60,7 @@ export function createDaemonServer({
   observer,
   actRunner,
   windowManager,
+  drawManager = null,
   indicator = safety?.indicator ?? null,
   startTimeMs = Date.now(),
 } = {}) {
@@ -254,6 +255,27 @@ export function createDaemonServer({
       if (method === 'POST' && pathname === '/v1/window') {
         const body = await readJsonBody(req);
         const result = await windowManager.handle(body, { approved: false });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/draw') {
+        if (!drawManager) {
+          throw new HttpError(501, '标注 overlay 未启用');
+        }
+        const body = await readJsonBody(req);
+        const controller = extractControllerHeader(req);
+        const result = await drawManager.draw(body, { controller });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/draw/clear') {
+        if (!drawManager) {
+          throw new HttpError(501, '标注 overlay 未启用');
+        }
+        const body = await readJsonBody(req);
+        const result = await drawManager.clear(body, { reason: 'api_clear' });
         sendJson(res, result.statusCode, result.body);
         return;
       }

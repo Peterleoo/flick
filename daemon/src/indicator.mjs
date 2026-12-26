@@ -448,6 +448,8 @@ export function createIndicator({
       : safety && typeof safety.isUserBusy === 'function'
         ? () => safety.isUserBusy()
         : null;
+  let externalOverlayChecker = null;
+  const stateListeners = new Set();
 
   let trayHandle = null;
   let borderHwnds = null; // 4 个边窗句柄 [top, bottom, left, right]
@@ -567,8 +569,17 @@ export function createIndicator({
     return state === 'acting' || state === 'idle-keep';
   }
 
+  function hasExternalOverlay() {
+    if (typeof externalOverlayChecker !== 'function') return false;
+    return Boolean(safeCall('externalOverlayChecker', () => externalOverlayChecker(), { silent: true }));
+  }
+
+  function shouldPollUserInput() {
+    return isYieldableState(currentState) || (currentState === 'idle' && hasExternalOverlay());
+  }
+
   function checkAndYieldIfUserBusy() {
-    if (disposed || !userBusyChecker || !isYieldableState(currentState)) return false;
+    if (disposed || !userBusyChecker || !shouldPollUserInput()) return false;
     const res = safeCall('isUserBusy', () => userBusyChecker(), { silent: true });
     const busy = typeof res === 'boolean' ? res : Boolean(res?.busy);
     if (!busy) return false;
@@ -580,7 +591,7 @@ export function createIndicator({
   function startUserInputPollingIfNeeded() {
     if (userInputTimer || disposed) return;
     if (!userBusyChecker) return;
-    if (!isYieldableState(currentState)) return;
+    if (!shouldPollUserInput()) return;
     if (!(userInputPollIntervalMs > 0)) return;
     userInputTimer = setInterval(() => {
       checkAndYieldIfUserBusy();
@@ -951,6 +962,7 @@ export function createIndicator({
   }
 
   function applyState(nextState, goal = '') {
+    const prevState = currentState;
     currentState = nextState;
     currentGoal = typeof goal === 'string' ? goal : '';
     currentView = buildView(currentState, currentGoal);
@@ -958,10 +970,14 @@ export function createIndicator({
     syncTray(currentView);
     syncOverlays(currentView);
 
-    if (isYieldableState(currentState)) {
+    if (shouldPollUserInput()) {
       startUserInputPollingIfNeeded();
     } else {
       stopUserInputPolling();
+    }
+
+    for (const listener of stateListeners) {
+      safeCall('onStateChange', () => listener(currentState, prevState));
     }
 
     pumpOnce();
@@ -993,11 +1009,28 @@ export function createIndicator({
 
     setUserBusyChecker(fn) {
       userBusyChecker = typeof fn === 'function' ? fn : null;
-      if (userBusyChecker && isYieldableState(currentState)) {
+      if (userBusyChecker && shouldPollUserInput()) {
         startUserInputPollingIfNeeded();
       } else if (!userBusyChecker) {
         stopUserInputPolling();
       }
+    },
+
+    setExternalOverlayChecker(fn) {
+      externalOverlayChecker = typeof fn === 'function' ? fn : null;
+      if (shouldPollUserInput()) {
+        startUserInputPollingIfNeeded();
+      } else {
+        stopUserInputPolling();
+      }
+    },
+
+    onStateChange(fn) {
+      if (typeof fn !== 'function') return () => {};
+      stateListeners.add(fn);
+      return () => {
+        stateListeners.delete(fn);
+      };
     },
 
     setState(nextState, goal = '', { immediate = false, controller } = {}) {
@@ -1060,6 +1093,42 @@ export function createIndicator({
     },
 
     /**
+     * 响应一次屏幕标注绘制：同步控制者名牌，并确保用户输入退让检测处于激活状态。
+     */
+    notifyDraw({ controller } = {}) {
+      if (disposed) return currentView;
+      if (controller !== undefined) {
+        currentController = normalizeControllerName(controller);
+      }
+      if (currentState === 'idle' || currentState === 'idle-keep' || currentState === 'yielding') {
+        if (idleTimeoutMs > 0) {
+          const view = applyState('idle-keep', '');
+          armIdleTimer();
+          return view;
+        }
+        if (currentState === 'yielding') {
+          const view = applyState('idle', '');
+          return view;
+        }
+        currentView = buildView(currentState, currentGoal);
+        if (shouldPollUserInput()) {
+          startUserInputPollingIfNeeded();
+        }
+        return currentView;
+      }
+      currentView = buildView(currentState, currentGoal);
+      if (currentView.cursorRing.visible) {
+        if (lastRingRect) {
+          syncControllerBadge(currentView, lastRingRect, { forceRedraw: true, fromPoll: false });
+        } else {
+          syncCursorRing(currentView, { forceRedraw: false, fromPoll: false });
+        }
+        pumpOnce();
+      }
+      return currentView;
+    },
+
+    /**
      * 主动触发一次光标位置同步（供测试或外部手动刷新使用）。
      */
     pollCursorNow() {
@@ -1092,6 +1161,8 @@ export function createIndicator({
       stopCursorPolling();
       stopUserInputPolling();
       stopPump();
+      stateListeners.clear();
+      externalOverlayChecker = null;
       lastRingStyleKey = null;
       lastRingPos = null;
       lastRingRect = null;

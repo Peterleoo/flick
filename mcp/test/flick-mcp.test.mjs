@@ -184,6 +184,7 @@ describe('Flick MCP server', () => {
         'flick_approve',
         'flick_stop',
         'flick_resume',
+        'flick_draw',
       ]);
 
       for (const tool of listResp.result.tools) {
@@ -207,6 +208,20 @@ describe('Flick MCP server', () => {
         'controlNameIncludes',
         'processName',
         'windowTitleIncludes',
+      ]);
+
+      const drawTool = listResp.result.tools.find((t) => t.name === 'flick_draw');
+      assert.ok(drawTool);
+      assert.match(drawTool.description, /click-through/);
+      assert.deepEqual(drawTool.inputSchema.properties.op.enum, ['draw', 'clear']);
+      assert.equal(drawTool.inputSchema.properties.ttlMs.maximum, 60000);
+      assert.deepEqual(drawTool.inputSchema.properties.shapes.items.properties.type.enum, [
+        'text',
+        'rect',
+        'circle',
+        'ellipse',
+        'arrow',
+        'line',
       ]);
     } finally {
       await client.close();
@@ -256,6 +271,30 @@ describe('Flick MCP server', () => {
         }
         if (req.method === 'POST' && req.url === '/v1/resume') {
           return { statusCode: 200, body: { ok: true, stopped: false } };
+        }
+        if (req.method === 'POST' && req.url === '/v1/draw') {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              id: req.body.id ?? 'drw_1',
+              ttlMs: req.body.ttlMs ?? 5000,
+              shapeCount: req.body.shapes?.length ?? 0,
+              activeCount: 1,
+              evictedIds: [],
+            },
+          };
+        }
+        if (req.method === 'POST' && req.url === '/v1/draw/clear') {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              cleared: 1,
+              clearedIds: req.body.id ? [req.body.id] : ['drw_1'],
+              activeCount: 0,
+            },
+          };
         }
         return { statusCode: 404, body: { ok: false, error: 'not_found' } };
       },
@@ -348,6 +387,56 @@ describe('Flick MCP server', () => {
       });
       assert.equal(resumeRes.result.isError, false);
       assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
+
+      // 7. flick_draw（draw + clear 按 id + clear 全部 + 参数校验）
+      const drawRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: {
+          op: 'draw',
+          id: 'mcp_box',
+          ttlMs: 8000,
+          color: '#2563eb',
+          strokeWidth: 4,
+          shapes: [
+            { type: 'rect', x: 100, y: 120, width: 160, height: 60 },
+            { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
+          ],
+        },
+      });
+      assert.equal(drawRes.result.isError, false);
+      assert.equal(JSON.parse(drawRes.result.content[0].text).id, 'mcp_box');
+      const drawReq = stub.requests.find((r) => r.url === '/v1/draw');
+      assert.deepEqual(drawReq.body, {
+        id: 'mcp_box',
+        ttlMs: 8000,
+        color: '#2563eb',
+        strokeWidth: 4,
+        shapes: [
+          { type: 'rect', x: 100, y: 120, width: 160, height: 60 },
+          { type: 'text', x: 100, y: 92, text: '点这里', fontSize: 18 },
+        ],
+      });
+
+      const clearOneRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: { op: 'clear', id: 'mcp_box' },
+      });
+      assert.equal(clearOneRes.result.isError, false);
+      const clearReqs = stub.requests.filter((r) => r.url === '/v1/draw/clear');
+      assert.deepEqual(clearReqs[0].body, { id: 'mcp_box' });
+
+      const clearAllRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: { op: 'clear' },
+      });
+      assert.equal(clearAllRes.result.isError, false);
+      assert.deepEqual(stub.requests.filter((r) => r.url === '/v1/draw/clear')[1].body, {});
+
+      const badDrawRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: { op: 'draw', shapes: [] },
+      });
+      assert.equal(badDrawRes.result.isError, true);
 
       // 确认全部转发请求默认携带 X-Flick-Controller: antigravity
       assert.equal(CONTROLLER_HEADER, 'X-Flick-Controller');
