@@ -78,7 +78,7 @@ export function detectTailscaleAddress(interfaces = os.networkInterfaces()) {
 }
 
 /**
- * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms / --approval-ttl-ms / --sensitive-patterns）。
+ * 解析命令行参数（--bind / --port / --token-file / --log-file / --indicator-idle-timeout-ms / --approval-ttl-ms / --sensitive-patterns / --app-allowlist）。
  */
 function parseArgs(argv = []) {
   const out = {};
@@ -99,6 +99,9 @@ function parseArgs(argv = []) {
     } else if (arg === '--sensitive-patterns' && i + 1 < argv.length) {
       if (!out.sensitivePatterns) out.sensitivePatterns = [];
       out.sensitivePatterns.push(argv[++i]);
+    } else if (arg === '--app-allowlist' && i + 1 < argv.length) {
+      if (!out.appAllowlist) out.appAllowlist = [];
+      out.appAllowlist.push(argv[++i]);
     }
   }
   return out;
@@ -156,6 +159,88 @@ export function parseSensitivePatterns(raw) {
 }
 
 /**
+ * 规范化进程名用于比较：去首尾空白、转小写、容忍 .exe 后缀差异。
+ */
+export function normalizeProcessName(name) {
+  return String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/i, '');
+}
+
+/**
+ * 解析应用 allowlist（进程名清单，空数组表示不限制；支持逗号分隔字符串、JSON 字符串数组或字符串数组）。
+ */
+export function parseAppAllowlist(raw) {
+  if (raw === undefined || raw === null) return [];
+
+  const items = [];
+  const seen = new Set();
+  const pushEntry = (entry) => {
+    const cleaned = entry.trim();
+    if (!cleaned) return;
+    const norm = normalizeProcessName(cleaned);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    items.push(cleaned);
+  };
+
+  const collectString = (value) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('[')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error(`非法 appAllowlist 配置: ${String(value)}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error(`非法 appAllowlist 配置: ${String(value)}`);
+      }
+      for (const entry of parsed) {
+        if (typeof entry !== 'string') {
+          throw new Error(`非法 appAllowlist 配置: 数组元素必须为字符串`);
+        }
+        pushEntry(entry);
+      }
+      return;
+    }
+    for (const part of trimmed.split(',')) {
+      pushEntry(part);
+    }
+  };
+
+  if (typeof raw === 'string') {
+    collectString(raw);
+  } else if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry !== 'string') {
+        throw new Error(`非法 appAllowlist 配置: 元素必须为字符串`);
+      }
+      collectString(entry);
+    }
+  } else {
+    throw new Error(`非法 appAllowlist 配置: ${String(raw)}`);
+  }
+
+  return items;
+}
+
+/**
+ * 判断目标进程是否被 appAllowlist 允许。
+ * allowlist 为空时返回 true（默认不限制）；非空时大小写不敏感匹配进程名（容忍 .exe 后缀差异），空进程名拒绝。
+ */
+export function isProcessAllowed(processName, appAllowlist) {
+  if (!Array.isArray(appAllowlist) || appAllowlist.length === 0) {
+    return true;
+  }
+  const target = normalizeProcessName(processName);
+  if (!target) return false;
+  return appAllowlist.some((entry) => normalizeProcessName(entry) === target);
+}
+
+/**
  * 在 Windows 上尽力而为收紧 token 文件 ACL，仅当前用户可读写。
  */
 function tightenTokenAcl(tokenFile) {
@@ -189,6 +274,31 @@ export function loadOrCreateToken(tokenFile) {
   fs.writeFileSync(resolved, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
   tightenTokenAcl(resolved);
   return { token, created: true, tokenFile: resolved };
+}
+
+/**
+ * 生成新 Bearer token 并原地覆盖写入 tokenFile（保留已有文件 ACL，非 Windows 同时确保 0600 权限）。
+ * token 不进日志。
+ */
+export function rotateToken(tokenFile) {
+  const resolved = path.resolve(tokenFile);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const existed = fs.existsSync(resolved);
+  const token = crypto.randomBytes(32).toString('hex');
+  // 原地覆盖写入，保留已有文件的 NTFS ACL / POSIX 权限位
+  fs.writeFileSync(resolved, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  if (!existed) {
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(resolved, 0o600);
+      } catch {
+        // 尽力而为
+      }
+    } else {
+      tightenTokenAcl(resolved);
+    }
+  }
+  return { token, tokenFile: resolved };
 }
 
 /**
@@ -262,6 +372,9 @@ export function loadConfig({
     cli.sensitivePatterns ?? env.DESKTOP_HAND_SENSITIVE_PATTERNS;
   const sensitivePatterns = parseSensitivePatterns(rawSensitivePatterns);
 
+  const rawAppAllowlist = cli.appAllowlist ?? env.DESKTOP_HAND_APP_ALLOWLIST;
+  const appAllowlist = parseAppAllowlist(rawAppAllowlist);
+
   return {
     version: DAEMON_VERSION,
     bind,
@@ -271,5 +384,6 @@ export function loadConfig({
     indicatorIdleTimeoutMs: Math.floor(indicatorIdleTimeoutMs),
     approvalTtlMs: Math.floor(approvalTtlMs),
     sensitivePatterns,
+    appAllowlist,
   };
 }

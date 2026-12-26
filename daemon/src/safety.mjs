@@ -469,6 +469,9 @@ export class SafetyManager {
     // 合成输入宽限追踪（采用 uint32 tick 避免系统校时干扰）
     this.lastSyntheticStartTick = null;
     this.lastSyntheticEndTick = null;
+
+    // 复用 isUserBusy 注入被控提示层，实现用户输入即时退让（含合成输入宽限）
+    this.indicator?.setUserBusyChecker?.(() => this.isUserBusy());
   }
 
   setObserver(observer) {
@@ -656,6 +659,7 @@ export class SafetyManager {
     binding = null,
     observer = null,
     ttlMs = this.approvalTtlMs,
+    controller,
   }) {
     const batchId = `apr_${crypto.randomBytes(8).toString('hex')}`;
     const createdAtMs = this.nowFn();
@@ -707,6 +711,7 @@ export class SafetyManager {
       createdAtMs,
       expiresAtMs,
       binding: bindingSnapshot,
+      ...(controller !== undefined ? { controller } : {}),
     };
     this.pendingApprovals.set(batchId, record);
     this.logAction({
@@ -719,7 +724,11 @@ export class SafetyManager {
       highRiskSteps,
       binding: bindingSnapshot,
     });
-    this.indicator?.setState('approval', goal);
+    this.indicator?.setState(
+      'approval',
+      goal,
+      controller !== undefined ? { controller } : undefined
+    );
     return {
       batchId,
       goal,

@@ -21,9 +21,17 @@ async function main() {
   const config = loadConfig({ daemonDir: DAEMON_DIR });
   const { token, created, tokenFile } = loadOrCreateToken(config.tokenFile);
 
-  // 2. 初始化原生层、设置 DPI 感知并启动被控提示（系统托盘常驻）
+  // 2. 初始化原生层、设置 DPI 感知、检测自身权限级别并启动被控提示（系统托盘常驻）
   const native = createNative();
   const dpi = native.setDpiAware();
+  let elevated = false;
+  try {
+    elevated = Boolean(native.isCurrentProcessElevated?.());
+  } catch (err) {
+    console.warn(
+      `[desktop-hand] 权限级别检测失败，按非管理员继续: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
   const indicator = createIndicator({
     native,
     indicatorIdleTimeoutMs: config.indicatorIdleTimeoutMs,
@@ -46,12 +54,26 @@ async function main() {
     sensitivePatterns: config.sensitivePatterns,
   });
   const injector = createInjector({ native, safety });
-  const actRunner = createActRunner({ observer, injector, safety, native, indicator });
-  const windowManager = createWindowManager({ native, safety, observer });
+  const actRunner = createActRunner({
+    observer,
+    injector,
+    safety,
+    native,
+    indicator,
+    appAllowlist: config.appAllowlist,
+  });
+  const windowManager = createWindowManager({
+    native,
+    safety,
+    observer,
+    appAllowlist: config.appAllowlist,
+  });
 
   // 4. 启动 HTTP 服务与 Esc 急停轮询
   const server = createDaemonServer({
     token,
+    tokenFile,
+    elevated,
     version: config.version,
     safety,
     observer,
@@ -75,6 +97,14 @@ async function main() {
   console.log(`[desktop-hand] 被控提示空闲保持: ${config.indicatorIdleTimeoutMs}ms`);
   if (config.sensitivePatterns.length > 0) {
     console.log(`[desktop-hand] 追加敏感窗口规则数: ${config.sensitivePatterns.length}`);
+  }
+  if (config.appAllowlist.length > 0) {
+    console.log(`[desktop-hand] 应用 allowlist: ${config.appAllowlist.join(', ')}`);
+  }
+  if (elevated) {
+    console.warn(
+      '[desktop-hand] 警告: daemon 正以管理员权限运行（elevated=true），建议改用普通用户权限启动以收窄权限边界'
+    );
   }
 
   const shutdown = (signal) => {

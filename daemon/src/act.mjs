@@ -1,3 +1,4 @@
+import { isProcessAllowed, normalizeProcessName } from './config.mjs';
 import { computeControlDiff } from './observe.mjs';
 import {
   classifyBatchRisk,
@@ -86,13 +87,6 @@ function validateExpect(expect) {
       throw new ActValidationError(`expect.${key} 必须为非空字符串`, { field: key });
     }
   }
-}
-
-function normalizeProcessName(name) {
-  return String(name ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/\.exe$/i, '');
 }
 
 /**
@@ -293,9 +287,94 @@ export function createActRunner({
   safety,
   native,
   indicator = safety?.indicator ?? null,
+  appAllowlist = [],
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   nowFn = () => Date.now(),
 } = {}) {
+  const allowlist = Array.isArray(appAllowlist) ? [...appAllowlist] : [];
+
+  function checkTargetIntegrity(fgWindow, goal) {
+    const hasCurrentFn = typeof native?.getCurrentProcessIntegrityLevel === 'function';
+    const hasTargetFn = typeof native?.getProcessIntegrityLevel === 'function';
+    if (!hasCurrentFn && !hasTargetFn) {
+      return { blocked: false };
+    }
+    if (!hasCurrentFn || !hasTargetFn) {
+      safety.logAction({
+        tool: 'act',
+        goal,
+        process: fgWindow?.process ?? '',
+        pid: fgWindow?.pid ?? null,
+        result: 'integrity_check_failed',
+        reason: 'missing_integrity_api',
+      });
+      return { blocked: false };
+    }
+    if (!fgWindow || !Number.isInteger(fgWindow.pid) || fgWindow.pid <= 0) {
+      safety.logAction({
+        tool: 'act',
+        goal,
+        process: fgWindow?.process ?? '',
+        pid: fgWindow?.pid ?? null,
+        result: 'integrity_check_failed',
+        reason: 'missing_foreground_pid',
+      });
+      return { blocked: false };
+    }
+
+    try {
+      const daemonLevel = native.getCurrentProcessIntegrityLevel();
+      const targetLevel = native.getProcessIntegrityLevel(fgWindow.pid);
+      if (
+        typeof daemonLevel !== 'number' ||
+        !Number.isFinite(daemonLevel) ||
+        typeof targetLevel !== 'number' ||
+        !Number.isFinite(targetLevel)
+      ) {
+        safety.logAction({
+          tool: 'act',
+          goal,
+          process: fgWindow.process ?? '',
+          pid: fgWindow.pid,
+          result: 'integrity_check_failed',
+          reason: 'integrity_level_unavailable',
+        });
+        return { blocked: false };
+      }
+
+      if (targetLevel > daemonLevel) {
+        safety.logAction({
+          tool: 'act',
+          goal,
+          process: fgWindow.process ?? '',
+          pid: fgWindow.pid,
+          daemonIntegrityLevel: daemonLevel,
+          targetIntegrityLevel: targetLevel,
+          result: 'elevated_target_denied',
+        });
+        return {
+          blocked: true,
+          statusCode: 403,
+          body: {
+            ok: false,
+            elevatedTarget: true,
+            error: '禁止向提权窗口注入',
+          },
+        };
+      }
+      return { blocked: false };
+    } catch (err) {
+      safety.logAction({
+        tool: 'act',
+        goal,
+        process: fgWindow.process ?? '',
+        pid: fgWindow.pid,
+        result: 'integrity_check_failed',
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      return { blocked: false };
+    }
+  }
   function captureFocusSnapshot() {
     const fg = native?.getForegroundWindow?.();
     if (!fg) return null;
@@ -435,7 +514,7 @@ export function createActRunner({
   }
 
   return {
-    async execute(body, { approved = false } = {}) {
+    async execute(body, { approved = false, controller } = {}) {
       validateActRequest(body);
       const { actions, goal = '', dryRun = false, risk: batchRisk, expect } = body;
 
@@ -498,6 +577,34 @@ export function createActRunner({
         };
       }
 
+      // 应用 allowlist 校验（非空时，目标前台进程不在清单内整批拒绝 403）
+      if (allowlist.length > 0 && !isProcessAllowed(fgWindow?.process, allowlist)) {
+        safety.logAction({
+          tool: 'act',
+          goal,
+          risk: riskEval.risk,
+          approved,
+          process: fgWindow?.process ?? '',
+          result: 'allowlist_denied',
+        });
+        return {
+          statusCode: 403,
+          body: {
+            ok: false,
+            error: '目标应用不在 allowlist',
+          },
+        };
+      }
+
+      // 禁向提权窗口注入（目标窗口进程完整性级别高于 daemon 自身时拒绝整批 403；检测失败放行并记日志）
+      const integrityCheck = checkTargetIntegrity(fgWindow, goal);
+      if (integrityCheck.blocked) {
+        return {
+          statusCode: integrityCheck.statusCode,
+          body: integrityCheck.body,
+        };
+      }
+
       // 上下文不符：整批中止、不执行任何一步（位于高风险挂起判断之前）
       if (expectRes && !expectRes.ok) {
         safety.logAction({
@@ -531,15 +638,44 @@ export function createActRunner({
           steps: stepsSummary,
           highRiskSteps: riskEval.highRiskSteps,
           observer,
+          controller,
         });
         if (indicator && indicator !== safety?.indicator) {
-          indicator.setState('approval', goal);
+          indicator.setState(
+            'approval',
+            goal,
+            controller !== undefined ? { controller } : undefined
+          );
         }
         return {
           statusCode: 202,
           body: {
             ok: false,
             pendingApproval,
+          },
+        };
+      }
+
+      // 执行前若用户正在手动操作（含 yielding 期间），直接忙碌让行，不闪烁被控提示、不执行任何一步
+      if (safety.isUserBusy().busy) {
+        indicator?.setState('yielding');
+        const results = [{ index: 0, ok: false, error: '用户正在手动操作，忙碌让行' }];
+        safety.logAction({
+          tool: 'act',
+          goal,
+          risk: riskEval.risk,
+          result: 'busy',
+          completedSteps: 0,
+          totalSteps: actions.length,
+          stoppedAt: 0,
+        });
+        return {
+          statusCode: 200,
+          body: {
+            ok: false,
+            busy: true,
+            results,
+            stoppedAt: 0,
           },
         };
       }
@@ -559,7 +695,11 @@ export function createActRunner({
       let expectedFocus = captureFocusSnapshot();
 
       const abortController = safety.beginBatch();
-      indicator?.setState('acting', goal);
+      indicator?.setState(
+        'acting',
+        goal,
+        controller !== undefined ? { controller } : undefined
+      );
       const results = [];
       let stoppedAt;
       let stopped = false;
@@ -702,6 +842,8 @@ export function createActRunner({
           indicator?.setState('stopped');
         } else if (safety.pendingCount() > 0) {
           indicator?.setState('approval', safety.getLatestPendingGoal?.() ?? '');
+        } else if (busy) {
+          indicator?.setState('yielding');
         } else {
           indicator?.setState('idle');
         }

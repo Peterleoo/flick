@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
 import { SafetyManager } from '../src/safety.mjs';
 import { createObserver } from '../src/observe.mjs';
@@ -7,15 +11,28 @@ import { createInjector } from '../src/inject.mjs';
 import { createActRunner } from '../src/act.mjs';
 import { createWindowManager } from '../src/window.mjs';
 import { createCapturer } from '../src/capture.mjs';
+import { INTEGRITY_LEVEL } from '../src/native.mjs';
 
-async function startTestDaemon({ approvalTtlMs } = {}) {
+async function startTestDaemon({
+  approvalTtlMs,
+  appAllowlist = [],
+  elevated = false,
+  tokenFile = null,
+  daemonIntegrityLevel,
+  targetIntegrityLevel,
+  actSleepFn,
+} = {}) {
   const token = 'test-secret-token-0123456789abcdef';
   const logs = [];
   const closedWindows = [];
+  const focusedWindows = [];
   const launched = [];
   const sentBatches = [];
   const indicatorStates = [];
   let nowMs = 1_700_000_000_000;
+  let tick = 50000;
+  let lastInput = 1000;
+  let escPressed = false;
 
   let controls = [
     { role: 'edit', name: '输入', rect: { x: 10, y: 10, width: 120, height: 24 }, enabled: true, focused: true },
@@ -42,14 +59,25 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
   };
 
   const native = {
-    getTickCount: () => 50000,
-    getLastInputTime: () => 1000,
-    isKeyDown: () => false,
+    getTickCount: () => tick,
+    getLastInputTime: () => lastInput,
+    isKeyDown: () => escPressed,
+    wasKeyPressed: () => escPressed,
+    ...(daemonIntegrityLevel !== undefined || targetIntegrityLevel !== undefined
+      ? {
+          getCurrentProcessIntegrityLevel: () => daemonIntegrityLevel ?? INTEGRITY_LEVEL.MEDIUM,
+          getProcessIntegrityLevel: () => targetIntegrityLevel,
+        }
+      : {}),
     getForegroundWindow: () => winInfo,
     getFocusedWindow: () => ({ hwnd: winInfo.hwnd, hwndActive: winInfo.hwnd, hwndFocus: 501 }),
     getWindowInfo: (hwnd) => (hwnd === winInfo.hwnd ? winInfo : null),
     listWindows: () => [winInfo],
-    focusWindow: (hwnd) => hwnd === winInfo.hwnd,
+    focusWindow: (hwnd) => {
+      if (hwnd !== winInfo.hwnd) return false;
+      focusedWindows.push(hwnd);
+      return true;
+    },
     closeWindow: (hwnd) => {
       closedWindows.push(hwnd);
       return true;
@@ -77,11 +105,20 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
   const capture = createCapturer({ native });
   const observer = createObserver({ native, uia, capture, safety });
   const injector = createInjector({ native, safety, sleepFn: async () => {} });
-  const actRunner = createActRunner({ observer, injector, safety, native, indicator, sleepFn: async () => {} });
+  const actRunner = createActRunner({
+    observer,
+    injector,
+    safety,
+    native,
+    indicator,
+    appAllowlist,
+    sleepFn: actSleepFn ?? (async () => {}),
+  });
   const windowManager = createWindowManager({
     native,
     safety,
     observer,
+    appAllowlist,
     spawnProcess: (p, args) => {
       launched.push({ path: p, args });
       return { pid: 4321 };
@@ -90,6 +127,8 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
 
   const server = createDaemonServer({
     token,
+    tokenFile,
+    elevated,
     safety,
     observer,
     actRunner,
@@ -102,6 +141,7 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
 
   return {
     token,
+    port: addr.port,
     baseUrl,
     server,
     safety,
@@ -109,6 +149,7 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
     indicatorStates,
     logs,
     sentBatches,
+    focusedWindows,
     closedWindows,
     launched,
     setControls: (c) => {
@@ -116,6 +157,13 @@ async function startTestDaemon({ approvalTtlMs } = {}) {
     },
     setWindow: (w) => {
       winInfo = w;
+    },
+    setBusy: (isBusy = true) => {
+      tick = 60000;
+      lastInput = isBusy ? 59900 : 1000;
+    },
+    setEscPressed: (val) => {
+      escPressed = Boolean(val);
     },
     advanceTime: (ms) => {
       nowMs += ms;
@@ -520,6 +568,342 @@ test('审批绑定：过期作废、窗口变化作废、焦点变化作废、�
     // 日志不含敏感输入原文
     assert.equal(JSON.stringify(ctx.logs).includes('敏感输入内容'), false);
   } finally {
+    await ctx.close();
+  }
+});
+
+test('GET /v1/status 返回 elevated 布尔字段（默认 false，提权时 true）', async () => {
+  const normal = await startTestDaemon({ elevated: false });
+  const admin = await startTestDaemon({ elevated: true });
+  try {
+    const r1 = await fetch(`${normal.baseUrl}/v1/status`, {
+      headers: { Authorization: `Bearer ${normal.token}` },
+    });
+    assert.equal(r1.status, 200);
+    const b1 = await r1.json();
+    assert.strictEqual(b1.elevated, false);
+
+    const r2 = await fetch(`${admin.baseUrl}/v1/status`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    assert.equal(r2.status, 200);
+    const b2 = await r2.json();
+    assert.strictEqual(b2.elevated, true);
+  } finally {
+    await normal.close();
+    await admin.close();
+  }
+});
+
+test('HTTP allowlist：非空时拦截 act / window focus / close 返回 403，observe 不受限，命中清单正常放行', async () => {
+  const ctx = await startTestDaemon({ appAllowlist: ['notepad.exe'] });
+  const headers = {
+    Authorization: `Bearer ${ctx.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 当前前台窗口是 demo.exe（不在 allowlist）
+    // 1. observe 不受限 -> 200
+    const obsRes = await fetch(`${ctx.baseUrl}/v1/observe`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(obsRes.status, 200);
+    assert.equal((await obsRes.json()).ok, true);
+
+    // 2. act 被拦截 -> 403
+    const actDenied = await fetch(`${ctx.baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 10, y: 10 } }] }),
+    });
+    assert.equal(actDenied.status, 403);
+    assert.deepEqual(await actDenied.json(), { ok: false, error: '目标应用不在 allowlist' });
+    assert.equal(ctx.sentBatches.length, 0);
+
+    // 3. window focus 被拦截 -> 403
+    const focusDenied = await fetch(`${ctx.baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'focus', target: '500:1234' }),
+    });
+    assert.equal(focusDenied.status, 403);
+    assert.deepEqual(await focusDenied.json(), { ok: false, error: '目标应用不在 allowlist' });
+    assert.equal(ctx.focusedWindows.length, 0);
+
+    // 4. window close 被拦截 -> 403（不进 202 挂起队列）
+    const closeDenied = await fetch(`${ctx.baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'close', target: '500:1234' }),
+    });
+    assert.equal(closeDenied.status, 403);
+    assert.deepEqual(await closeDenied.json(), { ok: false, error: '目标应用不在 allowlist' });
+    assert.equal(ctx.safety.pendingCount(), 0);
+    assert.equal(ctx.closedWindows.length, 0);
+
+    // 5. 切到清单内的 notepad.exe -> act / focus / close 正常放行
+    ctx.setWindow({
+      hwnd: 500,
+      pid: 1234,
+      title: '无标题 - 记事本',
+      process: 'notepad.exe',
+      rect: { x: 0, y: 0, width: 400, height: 300 },
+      foreground: true,
+    });
+
+    const actAllowed = await fetch(`${ctx.baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ actions: [{ type: 'click', target: { x: 10, y: 10 } }] }),
+    });
+    assert.equal(actAllowed.status, 200);
+    assert.equal((await actAllowed.json()).ok, true);
+    assert.ok(ctx.sentBatches.length > 0);
+
+    const focusAllowed = await fetch(`${ctx.baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'focus', target: '500:1234' }),
+    });
+    assert.equal(focusAllowed.status, 200);
+    assert.deepEqual(ctx.focusedWindows, [500]);
+
+    const closeAllowed = await fetch(`${ctx.baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'close', target: '500:1234' }),
+    });
+    assert.equal(closeAllowed.status, 202);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('POST /v1/token/rotate：需现 token 鉴权，写 token 文件，旧 token 立即失效，新 token 立即可用，日志不泄露', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-rotate-'));
+  const tokenFile = path.join(tmpDir, 'token.txt');
+  const ctx = await startTestDaemon({ tokenFile });
+  fs.writeFileSync(tokenFile, `${ctx.token}\n`, { encoding: 'utf8', mode: 0o600 });
+
+  try {
+    // 1. 无 token / 错 token 轮换 -> 401
+    const noAuth = await fetch(`${ctx.baseUrl}/v1/token/rotate`, { method: 'POST' });
+    assert.equal(noAuth.status, 401);
+
+    const badAuth = await fetch(`${ctx.baseUrl}/v1/token/rotate`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(badAuth.status, 401);
+
+    // 2. 正确旧 token 轮换 -> 200 返回新 token 一次
+    const rotRes = await fetch(`${ctx.baseUrl}/v1/token/rotate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctx.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rotRes.status, 200);
+    const rotBody = await rotRes.json();
+    assert.equal(rotBody.ok, true);
+    assert.equal(typeof rotBody.token, 'string');
+    assert.equal(rotBody.token.length, 64);
+    assert.notEqual(rotBody.token, ctx.token);
+    assert.equal(typeof rotBody.rotatedAt, 'string');
+
+    // token 文件已更新并保留权限
+    assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), rotBody.token);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+    }
+
+    // 3. 旧 token 立即失效（401）
+    const oldStatus = await fetch(`${ctx.baseUrl}/v1/status`, {
+      headers: { Authorization: `Bearer ${ctx.token}` },
+    });
+    assert.equal(oldStatus.status, 401);
+
+    const oldRotate = await fetch(`${ctx.baseUrl}/v1/token/rotate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ctx.token}` },
+    });
+    assert.equal(oldRotate.status, 401);
+
+    // 4. 新 token 立即可用（200）
+    const newStatus = await fetch(`${ctx.baseUrl}/v1/status`, {
+      headers: { Authorization: `Bearer ${rotBody.token}` },
+    });
+    assert.equal(newStatus.status, 200);
+    assert.equal((await newStatus.json()).ok, true);
+
+    // 5. 日志记录轮换事件但绝不含旧/新 token
+    assert.ok(ctx.logs.some((e) => e.tool === 'token:rotate' && e.result === 'ok'));
+    const allLogs = JSON.stringify(ctx.logs);
+    assert.equal(allLogs.includes(ctx.token), false);
+    assert.equal(allLogs.includes(rotBody.token), false);
+  } finally {
+    await ctx.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('断连 fail-closed：act 执行中连接断开不影响安全闸（急停/忙碌照常），无请求时零动作', async () => {
+  let enterWaitResolve;
+  let releaseWaitResolve;
+  const enteredWait = new Promise((r) => {
+    enterWaitResolve = r;
+  });
+  const waitGate = new Promise((r) => {
+    releaseWaitResolve = r;
+  });
+
+  const ctx = await startTestDaemon({
+    actSleepFn: async () => {
+      enterWaitResolve?.();
+      await waitGate;
+    },
+  });
+
+  try {
+    // 1. 无请求时空闲一段时间：daemon 不执行任何动作
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ctx.sentBatches.length, 0);
+    assert.equal(ctx.closedWindows.length, 0);
+    assert.equal(ctx.launched.length, 0);
+
+    // 2. 请求体未发完即断连：不执行任何动作且服务保持存活
+    await new Promise((resolve) => {
+      const abortedReq = http.request({
+        hostname: '127.0.0.1',
+        port: ctx.port,
+        path: '/v1/act',
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ctx.token}`,
+          'Content-Type': 'application/json',
+          'Content-Length': 100,
+        },
+      });
+      abortedReq.on('error', () => resolve());
+      abortedReq.write('{"actions":[');
+      setTimeout(() => abortedReq.destroy(), 10);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ctx.sentBatches.length, 0);
+
+    // 3. act 执行中（第 1 步 wait）helper 断开 TCP 连接 -> 触发急停，后续点击绝不执行且安全闸状态正常恢复
+    const bodyStr = JSON.stringify({
+      goal: '断连安全闸测试',
+      actions: [
+        { type: 'wait', ms: 500 },
+        { type: 'click', target: { x: 50, y: 50 } },
+      ],
+    });
+    const disconnectReq = http.request({
+      hostname: '127.0.0.1',
+      port: ctx.port,
+      path: '/v1/act',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ctx.token}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(bodyStr),
+      },
+    });
+    disconnectReq.on('error', () => {});
+    disconnectReq.end(bodyStr);
+
+    // 等待批次进入 wait 阶段
+    await enteredWait;
+    // 模拟 helper 连接突然断开
+    disconnectReq.destroy();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 触发急停并放行 waitGate：已开始批次的安全闸照常生效，中止后续点击
+    ctx.setEscPressed(true);
+    ctx.safety.checkEmergencyStop();
+    releaseWaitResolve();
+
+    // 等待批次结束（activeBatchAbort 清空）
+    for (let i = 0; i < 40 && ctx.safety.activeBatchAbort !== null; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.equal(ctx.safety.activeBatchAbort, null);
+    assert.equal(ctx.sentBatches.length, 0, '断连后急停应中止后续步骤，不得执行 click');
+    assert.equal(ctx.indicator.state, 'stopped');
+
+    // 服务仍健康可用
+    const statusRes = await fetch(`${ctx.baseUrl}/v1/status`, {
+      headers: { Authorization: `Bearer ${ctx.token}` },
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal((await statusRes.json()).stopped, true);
+  } finally {
+    releaseWaitResolve?.();
+    await ctx.close();
+  }
+});
+
+test('断连 fail-closed（忙碌让行）：act 执行中连接断开后用户手动输入仍触发忙碌让行', async () => {
+  let enterWaitResolve;
+  let releaseWaitResolve;
+  const enteredWait = new Promise((r) => {
+    enterWaitResolve = r;
+  });
+  const waitGate = new Promise((r) => {
+    releaseWaitResolve = r;
+  });
+
+  const ctx = await startTestDaemon({
+    actSleepFn: async () => {
+      enterWaitResolve?.();
+      await waitGate;
+    },
+  });
+
+  try {
+    const bodyStr = JSON.stringify({
+      goal: '断连忙碌让行测试',
+      actions: [
+        { type: 'wait', ms: 500 },
+        { type: 'click', target: { x: 50, y: 50 } },
+      ],
+    });
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port: ctx.port,
+      path: '/v1/act',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ctx.token}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(bodyStr),
+      },
+    });
+    req.on('error', () => {});
+    req.end(bodyStr);
+
+    await enteredWait;
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 用户开始手动输入 -> 忙碌让行照常生效
+    ctx.setBusy(true);
+    releaseWaitResolve();
+
+    for (let i = 0; i < 40 && ctx.safety.activeBatchAbort !== null; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    assert.equal(ctx.safety.activeBatchAbort, null);
+    assert.equal(ctx.sentBatches.length, 0, '断连后用户忙碌让行应中止后续步骤');
+    assert.ok(ctx.logs.some((e) => e.tool === 'act' && e.result === 'busy'));
+    assert.equal(ctx.indicator.state, 'yielding');
+  } finally {
+    releaseWaitResolve?.();
     await ctx.close();
   }
 });

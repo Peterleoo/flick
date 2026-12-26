@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { isProcessAllowed } from './config.mjs';
 import { classifyActionRisk, summarizeAction } from './safety.mjs';
 
 export class WindowError extends Error {
@@ -46,8 +47,10 @@ export function createWindowManager({
   native,
   safety,
   observer = null,
+  appAllowlist = [],
   spawnProcess = defaultSpawnProcess,
 } = {}) {
+  const allowlist = Array.isArray(appAllowlist) ? [...appAllowlist] : [];
   return {
     async handle(body, { approved = false } = {}) {
       if (!body || typeof body !== 'object') {
@@ -74,6 +77,18 @@ export function createWindowManager({
         const info = native.getWindowInfo(hwnd);
         if (!info || info.pid !== pid) {
           throw new WindowError(`未找到窗口 ${target}`, 404);
+        }
+        if (allowlist.length > 0 && !isProcessAllowed(info.process, allowlist)) {
+          safety?.logAction({
+            tool: 'window:focus',
+            target,
+            process: info.process ?? '',
+            result: 'allowlist_denied',
+          });
+          return {
+            statusCode: 403,
+            body: { ok: false, error: '目标应用不在 allowlist' },
+          };
         }
         const ok = Boolean(native.focusWindow(hwnd));
         safety?.logAction({
@@ -127,6 +142,19 @@ export function createWindowManager({
         const info = native.getWindowInfo(hwnd);
         if (!info || info.pid !== pid) {
           throw new WindowError(`未找到窗口 ${target}`, 404);
+        }
+        if (allowlist.length > 0 && !isProcessAllowed(info.process, allowlist)) {
+          safety?.logAction({
+            tool: 'window:close',
+            goal,
+            target,
+            process: info.process ?? '',
+            result: 'allowlist_denied',
+          });
+          return {
+            statusCode: 403,
+            body: { ok: false, error: '目标应用不在 allowlist' },
+          };
         }
 
         const actionObj = { type: 'window:close', target, risk: body.risk };

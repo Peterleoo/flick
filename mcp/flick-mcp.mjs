@@ -25,6 +25,8 @@ export const SERVER_INFO = Object.freeze({
 export const DEFAULT_TARGET_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 17890;
 export const DEFAULT_TIMEOUT_MS = 30_000;
+export const CONTROLLER_HEADER = 'X-Flick-Controller';
+export const DEFAULT_CONTROLLER = 'antigravity';
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024; // 16MB（兼容带 PNG base64 截图的 observe 响应）
 
 /**
@@ -328,6 +330,21 @@ export function loadToken({ env = process.env, homedir, tokenFile } = {}) {
 }
 
 /**
+ * 解析控制者名称（用于 X-Flick-Controller 显示名牌头，仅作展示不作鉴权）。
+ * 默认 antigravity，可通过环境变量 FLICK_CONTROLLER 改名。
+ */
+export function resolveControllerName(env = process.env, overrideController) {
+  if (overrideController !== undefined) {
+    return typeof overrideController === 'string' ? overrideController.trim().toLowerCase() : '';
+  }
+  const envName = typeof env?.FLICK_CONTROLLER === 'string' ? env.FLICK_CONTROLLER.trim() : '';
+  if (envName) {
+    return envName.toLowerCase();
+  }
+  return DEFAULT_CONTROLLER;
+}
+
+/**
  * 解析目标 daemon 地址与超时配置。
  */
 export function resolveDaemonConfig(env = process.env) {
@@ -347,7 +364,9 @@ export function resolveDaemonConfig(env = process.env) {
   const timeoutMs =
     Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? Math.floor(parsedTimeout) : DEFAULT_TIMEOUT_MS;
 
-  return { host, port, timeoutMs };
+  const controller = resolveControllerName(env);
+
+  return { host, port, timeoutMs, controller };
 }
 
 /**
@@ -361,6 +380,7 @@ export function requestDaemon({
   homedir,
   tokenFile,
   timeoutMs: overrideTimeoutMs,
+  controller: overrideController,
 }) {
   return new Promise((resolve, reject) => {
     let config;
@@ -374,11 +394,18 @@ export function requestDaemon({
     }
 
     const timeoutMs = overrideTimeoutMs ?? config.timeoutMs;
+    const controller =
+      overrideController !== undefined
+        ? resolveControllerName(env, overrideController)
+        : config.controller;
     const upperMethod = String(method || 'GET').toUpperCase();
     const headers = {
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
     };
+    if (controller) {
+      headers[CONTROLLER_HEADER] = controller;
+    }
 
     let payloadBuf = null;
     if (upperMethod !== 'GET') {
@@ -608,10 +635,11 @@ export function createMcpHandler({
   env = process.env,
   homedir,
   tokenFile,
+  controller,
   requestFn = requestDaemon,
 } = {}) {
   const callDaemon = (method, apiPath, body) =>
-    requestFn({ method, apiPath, body, env, homedir, tokenFile });
+    requestFn({ method, apiPath, body, env, homedir, tokenFile, controller });
 
   const toolHandlers = {
     async flick_status() {
@@ -840,8 +868,9 @@ export function startStdioServer({
   env = process.env,
   homedir,
   tokenFile,
+  controller,
 } = {}) {
-  const handleMessage = createMcpHandler({ env, homedir, tokenFile });
+  const handleMessage = createMcpHandler({ env, homedir, tokenFile, controller });
   const inFlight = new Set();
 
   function sendResponse(resp) {

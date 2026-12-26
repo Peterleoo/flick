@@ -71,6 +71,20 @@ const WM_CLOSE = 0x0010;
 const SW_RESTORE = 9;
 const DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const TOKEN_QUERY = 0x0008;
+const TOKEN_ELEVATION_CLASS = 20;
+const TOKEN_INTEGRITY_LEVEL_CLASS = 25;
+
+// Windows Mandatory Integrity Level RID 常量（winnt.h）
+export const INTEGRITY_LEVEL = Object.freeze({
+  UNTRUSTED: 0x0000,
+  LOW: 0x1000,
+  MEDIUM: 0x2000,
+  MEDIUM_PLUS: 0x2100,
+  HIGH: 0x3000,
+  SYSTEM: 0x4000,
+  PROTECTED_PROCESS: 0x5000,
+});
 const SM_CXSCREEN = 0;
 const SM_CYSCREEN = 1;
 const SM_XVIRTUALSCREEN = 76;
@@ -269,10 +283,20 @@ export function ensureWin32Bindings() {
     hbmColor: 'uintptr',
   });
 
+  const SID_AND_ATTRIBUTES = koffi.struct('SID_AND_ATTRIBUTES', {
+    Sid: 'void *',
+    Attributes: 'uint32',
+  });
+
+  const TOKEN_MANDATORY_LABEL = koffi.struct('TOKEN_MANDATORY_LABEL', {
+    Label: SID_AND_ATTRIBUTES,
+  });
+
   const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(uintptr hwnd, intptr lParam)');
 
   const user32 = koffi.load('user32.dll');
   const kernel32 = koffi.load('kernel32.dll');
+  const advapi32 = koffi.load('advapi32.dll');
   const dwmapi = koffi.load('dwmapi.dll');
   const gdi32 = koffi.load('gdi32.dll');
   const shell32 = koffi.load('shell32.dll');
@@ -288,6 +312,8 @@ export function ensureWin32Bindings() {
       GUID,
       NOTIFYICONDATAW,
       ICONINFO,
+      SID_AND_ATTRIBUTES,
+      TOKEN_MANDATORY_LABEL,
       LASTINPUTINFO,
       GUITHREADINFO,
       INPUT,
@@ -362,6 +388,7 @@ export function ensureWin32Bindings() {
     },
     kernel32: {
       GetTickCount: kernel32.func('uint32 __stdcall GetTickCount()'),
+      GetCurrentProcess: kernel32.func('uintptr __stdcall GetCurrentProcess()'),
       GetModuleHandleW: kernel32.func('uintptr __stdcall GetModuleHandleW(str16 lpModuleName)'),
       OpenProcess: kernel32.func(
         'uintptr __stdcall OpenProcess(uint32 dwDesiredAccess, bool bInheritHandle, uint32 dwProcessId)'
@@ -370,6 +397,18 @@ export function ensureWin32Bindings() {
         'bool __stdcall QueryFullProcessImageNameW(uintptr hProcess, uint32 dwFlags, _Out_ uint16 *lpExeName, _Inout_ uint32 *lpdwSize)'
       ),
       CloseHandle: kernel32.func('bool __stdcall CloseHandle(uintptr hObject)'),
+    },
+    advapi32: {
+      OpenProcessToken: advapi32.func(
+        'bool __stdcall OpenProcessToken(uintptr ProcessHandle, uint32 DesiredAccess, _Out_ uintptr *TokenHandle)'
+      ),
+      GetTokenInformation: advapi32.func(
+        'bool __stdcall GetTokenInformation(uintptr TokenHandle, uint32 TokenInformationClass, _Out_ uint8 *TokenInformation, uint32 TokenInformationLength, _Out_ uint32 *ReturnLength)'
+      ),
+      GetSidSubAuthorityCount: advapi32.func('void* __stdcall GetSidSubAuthorityCount(void *pSid)'),
+      GetSidSubAuthority: advapi32.func(
+        'void* __stdcall GetSidSubAuthority(void *pSid, uint32 nSubAuthority)'
+      ),
     },
     dwmapi: {
       DwmGetWindowAttribute: dwmapi.func(
@@ -672,11 +711,13 @@ export function recenterTextMask(mask, width, height) {
 }
 
 /**
- * 纯函数：使用 4x4 超采样内置 5x7 字形表生成居中的文字抗锯齿灰度掩码（0..255）。
+ * 纯函数：使用 4x4 超采样内置 5x7 字形表在任意矩形画布生成居中的文字抗锯齿灰度掩码（0..255）。
  */
-function rasterizeFallbackTextMask(text, size, innerDiameter) {
+function rasterizeFallbackTextMaskRect(text, width, height, { paddingX = 6, paddingY = 4 } = {}) {
   const clean = typeof text === 'string' ? text.trim() : '';
-  if (!clean || size < 8) return null;
+  const w = Math.max(0, Math.floor(width));
+  const h = Math.max(0, Math.floor(height));
+  if (!clean || w < 8 || h < 8) return null;
   const chars = Array.from(clean);
   const glyphW = 5;
   const glyphH = 7;
@@ -684,29 +725,31 @@ function rasterizeFallbackTextMask(text, size, innerDiameter) {
   const totalCols = chars.length * glyphW + Math.max(0, chars.length - 1) * gapCols;
   if (totalCols <= 0) return null;
 
-  const safeInner = Math.max(8, Number(innerDiameter) || size * 0.75);
-  const scale = Math.min((safeInner * 0.72) / totalCols, (safeInner * 0.30) / glyphH);
+  const availW = Math.max(4, w - paddingX * 2);
+  const availH = Math.max(4, h - paddingY * 2);
+  const scale = Math.min(availW / totalCols, availH / glyphH);
   if (!(scale > 0)) return null;
 
   const drawW = totalCols * scale;
   const drawH = glyphH * scale;
-  const originX = (size - drawW) / 2;
-  const originY = (size - drawH) / 2;
+  const originX = (w - drawW) / 2;
+  const originY = (h - drawH) / 2;
 
   const glyphs = chars.map(
     (ch) =>
       FALLBACK_GLYPHS_5X7[ch] ??
+      FALLBACK_GLYPHS_5X7[ch.toLowerCase()] ??
       FALLBACK_GLYPHS_5X7[ch.toUpperCase()] ??
       FALLBACK_GLYPHS_5X7['-']
   );
 
-  const mask = new Uint8Array(size * size);
+  const mask = new Uint8Array(w * h);
   const sub = 4;
   const invSub2 = 1 / (sub * sub);
   const xStart = Math.max(0, Math.floor(originX) - 1);
-  const xEnd = Math.min(size - 1, Math.ceil(originX + drawW) + 1);
+  const xEnd = Math.min(w - 1, Math.ceil(originX + drawW) + 1);
   const yStart = Math.max(0, Math.floor(originY) - 1);
-  const yEnd = Math.min(size - 1, Math.ceil(originY + drawH) + 1);
+  const yEnd = Math.min(h - 1, Math.ceil(originY + drawH) + 1);
 
   for (let y = yStart; y <= yEnd; y++) {
     for (let x = xStart; x <= xEnd; x++) {
@@ -730,20 +773,22 @@ function rasterizeFallbackTextMask(text, size, innerDiameter) {
         }
       }
       if (hits > 0) {
-        mask[y * size + x] = Math.round(hits * invSub2 * 255);
+        mask[y * w + x] = Math.round(hits * invSub2 * 255);
       }
     }
   }
-  return recenterTextMask(mask, size, size);
+  return recenterTextMask(mask, w, h);
 }
 
 /**
- * Windows GDI 文字掩码栅格化：使用 Microsoft YaHei UI（回退 Segoe UI）+ ANTIALIASED_QUALITY
- * 在黑底临时位图上绘制白字并提取精确抗锯齿灰度掩码，规避 GDI 直接写 32bpp 分层窗时清零 alpha 通道的问题。
+ * Windows GDI 矩形文字掩码栅格化：用于控制者名牌 pill 标签文字渲染。
+ * 使用 Microsoft YaHei UI（回退 Segoe UI）+ ANTIALIASED_QUALITY 在黑底临时位图上绘制白字并提取精确抗锯齿灰度掩码。
  */
-function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
+function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, paddingX = 7 }) {
   const cleanText = typeof text === 'string' ? text.trim() : '';
-  if (!cleanText || size < 8) return null;
+  const w = Math.max(0, Math.floor(width));
+  const h = Math.max(0, Math.floor(height));
+  if (!cleanText || w < 8 || h < 8) return null;
 
   let textDC = 0;
   let hBitmap = 0;
@@ -752,8 +797,8 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
   let oldFont = 0;
   let blackBrush = 0;
 
-  const createRingFont = (fontPx) => {
-    const families = ['Microsoft YaHei UI', 'Segoe UI'];
+  const createBadgeFont = (fontPx) => {
+    const families = ['Segoe UI', 'Microsoft YaHei UI'];
     for (const family of families) {
       const f = Number(
         api.gdi32.CreateFontW(
@@ -761,7 +806,7 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
           0,
           0,
           0,
-          FW_BOLD,
+          FW_SEMIBOLD,
           0,
           0,
           0,
@@ -781,21 +826,20 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
   try {
     textDC = api.gdi32.CreateCompatibleDC(screenDC);
     if (!textDC) return null;
-    hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, size, size);
+    hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
     if (!hBitmap) return null;
     oldBmp = api.gdi32.SelectObject(textDC, hBitmap);
 
     blackBrush = api.gdi32.CreateSolidBrush(0x00000000);
     if (!blackBrush) return null;
-    api.user32.FillRect(textDC, { left: 0, top: 0, right: size, bottom: size }, blackBrush);
+    api.user32.FillRect(textDC, { left: 0, top: 0, right: w, bottom: h }, blackBrush);
 
-    const safeInner = Math.max(8, Number(innerDiameter) || size * 0.8);
-    let fontPx = Math.max(10, Math.min(24, Math.round(safeInner * 0.30)));
-    hFont = createRingFont(fontPx);
+    let fontPx = Math.max(10, Math.min(14, Math.round(h * 0.58)));
+    hFont = createBadgeFont(fontPx);
     if (!hFont) return null;
     oldFont = api.gdi32.SelectObject(textDC, hFont);
 
-    const maxTextW = Math.max(8, Math.floor(safeInner * 0.82));
+    const maxTextW = Math.max(8, w - paddingX * 2);
     const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
     api.user32.DrawTextW(
       textDC,
@@ -808,7 +852,7 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
     if (measuredW > maxTextW && measuredW > 0) {
       const scaledPx = Math.max(9, Math.floor((fontPx * maxTextW) / measuredW));
       if (scaledPx < fontPx) {
-        const smallerFont = createRingFont(scaledPx);
+        const smallerFont = createBadgeFont(scaledPx);
         if (smallerFont) {
           api.gdi32.SelectObject(textDC, smallerFont);
           api.gdi32.DeleteObject(hFont);
@@ -824,7 +868,7 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
       textDC,
       cleanText,
       -1,
-      { left: 0, top: 0, right: size, bottom: size },
+      { left: 0, top: 0, right: w, bottom: h },
       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
     );
 
@@ -839,23 +883,23 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
 
     const bmiHeader = {
       biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
-      biWidth: size,
-      biHeight: -size,
+      biWidth: w,
+      biHeight: -h,
       biPlanes: 1,
       biBitCount: 32,
       biCompression: BI_RGB,
-      biSizeImage: size * size * 4,
+      biSizeImage: w * h * 4,
       biXPelsPerMeter: 0,
       biYPelsPerMeter: 0,
       biClrUsed: 0,
       biClrImportant: 0,
     };
-    const rawBgra = Buffer.alloc(size * size * 4);
-    const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, size, rawBgra, bmiHeader, DIB_RGB_COLORS);
+    const rawBgra = Buffer.alloc(w * h * 4);
+    const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, h, rawBgra, bmiHeader, DIB_RGB_COLORS);
     if (lines === 0) return null;
 
-    const rawMask = extractTextMaskFromBGRA(rawBgra, size, size);
-    return recenterTextMask(rawMask, size, size);
+    const rawMask = extractTextMaskFromBGRA(rawBgra, w, h);
+    return recenterTextMask(rawMask, w, h);
   } finally {
     if (blackBrush) api.gdi32.DeleteObject(blackBrush);
     if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
@@ -867,25 +911,24 @@ function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
 }
 
 /**
- * 纯函数：生成透明底抗锯齿彩色圆环 + 环内居中文字（带白色描边防背景干扰）的 32bpp 预乘 Alpha BGRA 像素缓冲区
+ * 纯函数：生成透明底抗锯齿彩色圆环 + 环内白色居中四角星芒小图标（带柔和暗色描边防浅色桌面融合）的 32bpp 预乘 Alpha BGRA 像素缓冲区
  * （供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
  */
 export function buildRingPixelsBGRA({
   size,
-  radius = 34,
-  thickness = 4,
+  radius = 18,
+  thickness = 3,
   colorRgb = [37, 99, 235],
   alpha = 235,
-  label = 'Peter',
-  textMask = null,
-  outlineColorRgb = [255, 255, 255],
+  icon = 'sparkle',
+  iconColorRgb = [255, 255, 255],
 } = {}) {
-  const rPx = Math.max(2, Number(radius) || 34);
-  const thick = Math.max(1, Math.min(rPx, Number(thickness) || 4));
+  const rPx = Math.max(2, Number(radius) || 18);
+  const thick = Math.max(1, Math.min(rPx, Number(thickness) || 3));
   const dim = Math.max(4, Math.floor(size ?? (Math.ceil(rPx) + 2) * 2));
   const [r = 37, g = 99, b = 235] = Array.isArray(colorRgb) ? colorRgb : [37, 99, 235];
-  const [or = 255, og = 255, ob = 255] = Array.isArray(outlineColorRgb)
-    ? outlineColorRgb
+  const [ir = 255, ig = 255, ib = 255] = Array.isArray(iconColorRgb)
+    ? iconColorRgb
     : [255, 255, 255];
   const baseAlpha = Math.max(0, Math.min(255, Math.round(alpha)));
 
@@ -893,37 +936,26 @@ export function buildRingPixelsBGRA({
   const center = dim / 2;
   const outerR = rPx;
   const innerR = Math.max(0.5, outerR - thick);
-  const innerDiameter = innerR * 2;
 
-  const cleanLabel = typeof label === 'string' ? label.trim() : '';
-  const effectiveMask =
-    textMask && textMask.length >= dim * dim
-      ? textMask
-      : cleanLabel
-        ? rasterizeFallbackTextMask(cleanLabel, dim, innerDiameter)
-        : null;
-
-  // 预计算白色描边核偏移（约 1.5px 抗锯齿描边，保证浅色/深色桌面上文字都清晰可读）
-  const outlineOffsets = [];
-  if (effectiveMask) {
-    for (let oy = -2; oy <= 2; oy++) {
-      for (let ox = -2; ox <= 2; ox++) {
-        const d = Math.hypot(ox, oy);
-        if (d > 1.75) continue;
-        const w = d <= 1.0 ? 1 : Math.max(0, (1.75 - d) / 0.75);
-        outlineOffsets.push({ ox, oy, w });
-      }
-    }
-  }
+  const drawSparkle = icon === 'sparkle' && innerR >= 4;
+  const starR = Math.max(3, innerR * 0.68);
+  const haloR = Math.min(innerR - 0.8, starR + 1.25);
+  const starPow = 0.6;
+  const sub = 4;
+  const invSub2 = 1 / (sub * sub);
 
   const cr = (r & 0xff) / 255;
   const cg = (g & 0xff) / 255;
   const cb = (b & 0xff) / 255;
-  const ocr = (or & 0xff) / 255;
-  const ocg = (og & 0xff) / 255;
-  const ocb = (ob & 0xff) / 255;
+  // 柔和深状态色描边保证白色星芒在纯白桌面窗口上同样清晰可辨
+  const hr = cr * 0.45;
+  const hg = cg * 0.45;
+  const hb = cb * 0.45;
+  const icr = (ir & 0xff) / 255;
+  const icg = (ig & 0xff) / 255;
+  const icb = (ib & 0xff) / 255;
   const baseA = baseAlpha / 255;
-  const outlineBaseA = Math.min(1, baseA * 0.96);
+  const haloBaseA = Math.min(1, baseA * 0.58);
 
   for (let y = 0; y < dim; y++) {
     const dy = y + 0.5 - center;
@@ -936,29 +968,35 @@ export function buildRingPixelsBGRA({
       const innerCov = Math.max(0, Math.min(1, dist - (innerR - 0.5)));
       const ringCov = outerCov * innerCov;
 
-      // 2. 环内文字与白色描边覆盖度（限制在圆环内部，不溢出环外）
-      let textCov = 0;
-      let outlineCov = 0;
-      if (effectiveMask && dist <= innerR + 0.25) {
-        const idx = y * dim + x;
-        textCov = effectiveMask[idx] / 255;
-        for (let k = 0; k < outlineOffsets.length; k++) {
-          const { ox, oy, w } = outlineOffsets[k];
-          const nx = x + ox;
-          const ny = y + oy;
-          if (nx < 0 || nx >= dim || ny < 0 || ny >= dim) continue;
-          const cov = (effectiveMask[ny * dim + nx] / 255) * w;
-          if (cov > outlineCov) outlineCov = cov;
+      // 2. 环内居中四角星芒小图标（4x4 超采样抗锯齿 + 柔和轮廓描边）
+      let starCov = 0;
+      let haloCov = 0;
+      if (drawSparkle && Math.abs(dx) <= haloR + 1 && Math.abs(dy) <= haloR + 1) {
+        let starHits = 0;
+        let haloHits = 0;
+        for (let sy = 0; sy < sub; sy++) {
+          const sdy = Math.abs(y + (sy + 0.5) / sub - center);
+          for (let sx = 0; sx < sub; sx++) {
+            const sdx = Math.abs(x + (sx + 0.5) / sub - center);
+            const starVal = (sdx / starR) ** starPow + (sdy / starR) ** starPow;
+            if (starVal <= 1) {
+              starHits++;
+              haloHits++;
+            } else if (haloR > starR) {
+              const haloVal = (sdx / haloR) ** starPow + (sdy / haloR) ** starPow;
+              if (haloVal <= 1) {
+                haloHits++;
+              }
+            }
+          }
         }
-        // 在接近圆环内沿时柔和裁切，避免描边侵入环外
-        const clipCov = Math.max(0, Math.min(1, innerR + 0.25 - dist));
-        textCov *= clipCov;
-        outlineCov *= clipCov;
+        starCov = starHits * invSub2;
+        haloCov = Math.max(0, haloHits - starHits) * invSub2;
       }
 
-      if (ringCov <= 0 && outlineCov <= 0 && textCov <= 0) continue;
+      if (ringCov <= 0 && haloCov <= 0 && starCov <= 0) continue;
 
-      // Porter-Duff source-over 预乘合成：圆环 -> 白色文字描边 -> 状态色文字
+      // Porter-Duff source-over 预乘合成：圆环 -> 星芒柔和描边 -> 白色星芒主体
       let dstR = 0;
       let dstG = 0;
       let dstB = 0;
@@ -972,17 +1010,130 @@ export function buildRingPixelsBGRA({
         dstA = sa;
       }
 
-      if (outlineCov > 0) {
-        const sa = outlineCov * outlineBaseA;
+      if (haloCov > 0) {
+        const sa = haloCov * haloBaseA;
         const inv = 1 - sa;
-        dstR = ocr * sa + dstR * inv;
-        dstG = ocg * sa + dstG * inv;
-        dstB = ocb * sa + dstB * inv;
+        dstR = hr * sa + dstR * inv;
+        dstG = hg * sa + dstG * inv;
+        dstB = hb * sa + dstB * inv;
         dstA = sa + dstA * inv;
       }
 
-      if (textCov > 0) {
-        const sa = textCov * baseA;
+      if (starCov > 0) {
+        const sa = starCov * baseA;
+        const inv = 1 - sa;
+        dstR = icr * sa + dstR * inv;
+        dstG = icg * sa + dstG * inv;
+        dstB = icb * sa + dstB * inv;
+        dstA = sa + dstA * inv;
+      }
+
+      const a = Math.max(0, Math.min(255, Math.round(dstA * 255)));
+      if (a <= 0) continue;
+      const off = (y * dim + x) * 4;
+      buf[off] = Math.min(a, Math.max(0, Math.round(dstB * 255)));
+      buf[off + 1] = Math.min(a, Math.max(0, Math.round(dstG * 255)));
+      buf[off + 2] = Math.min(a, Math.max(0, Math.round(dstR * 255)));
+      buf[off + 3] = a;
+    }
+  }
+  return buf;
+}
+
+/**
+ * 纯函数：计算控制者名牌 pill 标签尺寸。
+ */
+export function measureBadgeSize(text, { height = 22, paddingX = 8 } = {}) {
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (!clean) return { width: 0, height: 0 };
+  const h = Math.max(16, Math.floor(height));
+  const padX = Math.max(4, Math.floor(paddingX));
+  const chars = Array.from(clean).length;
+  const width = Math.max(36, Math.min(180, Math.ceil(chars * 7 + padX * 2)));
+  return { width, height: h };
+}
+
+/**
+ * 纯函数：生成透明底圆角 pill 控制者名牌的 32bpp 预乘 Alpha BGRA 像素缓冲区
+ * （供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
+ */
+export function buildBadgePixelsBGRA({
+  width,
+  height = 22,
+  text = '',
+  colorRgb = [37, 99, 235],
+  bgColorRgb = [24, 24, 28],
+  textColorRgb = [255, 255, 255],
+  alpha = 235,
+  borderThickness = 1.5,
+  textMask = null,
+} = {}) {
+  const clean = typeof text === 'string' ? text.trim() : '';
+  const measured = measureBadgeSize(clean, { height });
+  const w = Math.max(0, Math.floor(width ?? measured.width));
+  const h = Math.max(0, Math.floor(height ?? measured.height));
+  const buf = Buffer.alloc(w * h * 4);
+  if (!clean || w < 8 || h < 8) return buf;
+
+  const [cr8 = 37, cg8 = 99, cb8 = 235] = Array.isArray(colorRgb) ? colorRgb : [37, 99, 235];
+  const [br8 = 24, bg8 = 24, bb8 = 28] = Array.isArray(bgColorRgb) ? bgColorRgb : [24, 24, 28];
+  const [tr8 = 255, tg8 = 255, tb8 = 255] = Array.isArray(textColorRgb)
+    ? textColorRgb
+    : [255, 255, 255];
+  const baseA = Math.max(0, Math.min(255, Math.round(alpha))) / 255;
+  const fillBaseA = baseA * 0.92;
+
+  const effectiveMask =
+    textMask && textMask.length >= w * h
+      ? textMask
+      : rasterizeFallbackTextMaskRect(clean, w, h, { paddingX: 7, paddingY: 5 });
+
+  const r = h / 2;
+  const innerR = Math.max(0.5, r - Math.max(0.5, Number(borderThickness) || 1.5));
+  const segLeft = r;
+  const segRight = Math.max(r, w - r);
+  const cy = h / 2;
+
+  const cr = (cr8 & 0xff) / 255;
+  const cg = (cg8 & 0xff) / 255;
+  const cb = (cb8 & 0xff) / 255;
+  const br = (br8 & 0xff) / 255;
+  const bg = (bg8 & 0xff) / 255;
+  const bb = (bb8 & 0xff) / 255;
+  const tr = (tr8 & 0xff) / 255;
+  const tg = (tg8 & 0xff) / 255;
+  const tb = (tb8 & 0xff) / 255;
+
+  for (let y = 0; y < h; y++) {
+    const py = y + 0.5;
+    for (let x = 0; x < w; x++) {
+      const px = x + 0.5;
+      const clampedX = Math.max(segLeft, Math.min(segRight, px));
+      const dist = Math.hypot(px - clampedX, py - cy);
+
+      const outerCov = Math.max(0, Math.min(1, r + 0.5 - dist));
+      if (outerCov <= 0) continue;
+
+      const innerCov = Math.max(0, Math.min(1, innerR + 0.5 - dist));
+      const borderCov = Math.max(0, outerCov - innerCov);
+      const textCov = effectiveMask ? (effectiveMask[y * w + x] / 255) * innerCov : 0;
+
+      // Porter-Duff source-over 预乘合成：深色 pill 底 -> 状态色细边框 -> 白色名牌文字
+      let dstR = 0;
+      let dstG = 0;
+      let dstB = 0;
+      let dstA = 0;
+
+      if (innerCov > 0) {
+        const sa = innerCov * fillBaseA;
+        dstR = br * sa;
+        dstG = bg * sa;
+        dstB = bb * sa;
+        dstA = sa;
+      }
+
+      if (borderCov > 0) {
+        const sa = borderCov * baseA;
         const inv = 1 - sa;
         dstR = cr * sa + dstR * inv;
         dstG = cg * sa + dstG * inv;
@@ -990,9 +1141,18 @@ export function buildRingPixelsBGRA({
         dstA = sa + dstA * inv;
       }
 
+      if (textCov > 0) {
+        const sa = textCov * baseA;
+        const inv = 1 - sa;
+        dstR = tr * sa + dstR * inv;
+        dstG = tg * sa + dstG * inv;
+        dstB = tb * sa + dstB * inv;
+        dstA = sa + dstA * inv;
+      }
+
       const a = Math.max(0, Math.min(255, Math.round(dstA * 255)));
       if (a <= 0) continue;
-      const off = (y * dim + x) * 4;
+      const off = (y * w + x) * 4;
       buf[off] = Math.min(a, Math.max(0, Math.round(dstB * 255)));
       buf[off + 1] = Math.min(a, Math.max(0, Math.round(dstG * 255)));
       buf[off + 2] = Math.min(a, Math.max(0, Math.round(dstR * 255)));
@@ -1079,7 +1239,124 @@ export function createNative() {
     };
   }
 
+  function readTokenIntegrityLevel(api, hToken) {
+    let bufLen = 256;
+    let buf = Buffer.alloc(bufLen);
+    const retLen = [0];
+    let ok = api.advapi32.GetTokenInformation(
+      hToken,
+      TOKEN_INTEGRITY_LEVEL_CLASS,
+      buf,
+      bufLen,
+      retLen
+    );
+    if (!ok && retLen[0] > bufLen) {
+      bufLen = retLen[0];
+      buf = Buffer.alloc(bufLen);
+      ok = api.advapi32.GetTokenInformation(
+        hToken,
+        TOKEN_INTEGRITY_LEVEL_CLASS,
+        buf,
+        bufLen,
+        retLen
+      );
+    }
+    if (!ok) return null;
+
+    const label = api.koffi.decode(buf, api.types.TOKEN_MANDATORY_LABEL);
+    const pSid = label?.Label?.Sid;
+    if (!pSid) return null;
+
+    const countPtr = api.advapi32.GetSidSubAuthorityCount(pSid);
+    if (!countPtr) return null;
+    const subAuthCount = api.koffi.decode(countPtr, 'uint8');
+    if (!Number.isInteger(subAuthCount) || subAuthCount < 1) return null;
+
+    const ridPtr = api.advapi32.GetSidSubAuthority(pSid, subAuthCount - 1);
+    if (!ridPtr) return null;
+    const rid = api.koffi.decode(ridPtr, 'uint32') >>> 0;
+    // 保持 buf 在本作用域内存活直至解码完成
+    void buf.length;
+    return rid;
+  }
+
+  function readTokenElevation(api, hToken) {
+    const buf = Buffer.alloc(4);
+    const retLen = [0];
+    const ok = api.advapi32.GetTokenInformation(
+      hToken,
+      TOKEN_ELEVATION_CLASS,
+      buf,
+      buf.length,
+      retLen
+    );
+    if (!ok) return null;
+    return buf.readUInt32LE(0) !== 0;
+  }
+
+  function getProcessIntegrityLevelByHandle(api, hProc) {
+    const tokenOut = [0];
+    if (!api.advapi32.OpenProcessToken(hProc, TOKEN_QUERY, tokenOut) || !tokenOut[0]) {
+      return null;
+    }
+    const hToken = tokenOut[0];
+    try {
+      return readTokenIntegrityLevel(api, hToken);
+    } finally {
+      api.kernel32.CloseHandle(hToken);
+    }
+  }
+
   return {
+    /**
+     * 检测当前 daemon 进程是否以管理员/提权身份运行。
+     * Windows 通过 OpenProcessToken + GetTokenInformation(TokenElevation) 检测；非 Windows 检测 uid===0。
+     */
+    isCurrentProcessElevated() {
+      if (process.platform !== 'win32') {
+        return typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+      }
+      const api = getApi();
+      const hProc = api.kernel32.GetCurrentProcess();
+      const tokenOut = [0];
+      if (!api.advapi32.OpenProcessToken(hProc, TOKEN_QUERY, tokenOut) || !tokenOut[0]) {
+        return false;
+      }
+      const hToken = tokenOut[0];
+      try {
+        const elevated = readTokenElevation(api, hToken);
+        if (elevated !== null) return elevated;
+        const level = readTokenIntegrityLevel(api, hToken);
+        return typeof level === 'number' && level >= INTEGRITY_LEVEL.HIGH;
+      } finally {
+        api.kernel32.CloseHandle(hToken);
+      }
+    },
+
+    /**
+     * 获取当前 daemon 进程的 Mandatory Integrity Level RID（失败返回 null）。
+     */
+    getCurrentProcessIntegrityLevel() {
+      const api = getApi();
+      const hProc = api.kernel32.GetCurrentProcess();
+      return getProcessIntegrityLevelByHandle(api, hProc);
+    },
+
+    /**
+     * 获取指定 PID 进程的 Mandatory Integrity Level RID（失败返回 null）。
+     */
+    getProcessIntegrityLevel(pid) {
+      if (!Number.isInteger(pid) || pid <= 0) return null;
+      const api = getApi();
+      const hProc = api.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+      if (!hProc) return null;
+      try {
+        return getProcessIntegrityLevelByHandle(api, hProc);
+      } finally {
+        api.kernel32.CloseHandle(hProc);
+      }
+    },
+
     setDpiAware() {
       const api = getApi();
       // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -1494,7 +1771,7 @@ export function createNative() {
     },
 
     /**
-     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底彩色光标圆环与环内文字（默认「Peter」），不抢焦点、不改系统光标。
+     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底彩色光标圆环与环内白色居中四角星芒图标，不抢焦点、不改系统光标。
      */
     renderRingOverlay(
       hwnd,
@@ -1503,9 +1780,10 @@ export function createNative() {
         y = 0,
         width,
         height,
-        radius = 34,
-        thickness = 4,
-        label = 'Peter',
+        radius = 18,
+        thickness = 3,
+        icon = 'sparkle',
+        iconColorRgb = [255, 255, 255],
         colorRgb = [37, 99, 235],
         alpha = 235,
       } = {}
@@ -1521,7 +1799,6 @@ export function createNative() {
       const size = Math.max(4, rawSize);
       const w = size;
       const h = size;
-      const innerDiameter = Math.max(4, (Math.max(2, Number(radius) || 34) - Math.max(1, Number(thickness) || 4)) * 2);
 
       const screenDC = api.user32.GetDC(0);
       if (!screenDC) throw new Error('GetDC(0) 失败');
@@ -1529,22 +1806,14 @@ export function createNative() {
       let hBitmap = 0;
       let oldBmp = 0;
       try {
-        const textMask = label
-          ? rasterizeTextMaskGDI(api, screenDC, {
-              size,
-              text: label,
-              innerDiameter,
-            })
-          : null;
-
         const pixels = buildRingPixelsBGRA({
           size,
           radius,
           thickness,
           colorRgb,
           alpha,
-          label,
-          textMask,
+          icon,
+          iconColorRgb,
         });
 
         memDC = api.gdi32.CreateCompatibleDC(screenDC);
@@ -1595,6 +1864,123 @@ export function createNative() {
           ULW_ALPHA
         );
         if (!ok) throw new Error('UpdateLayeredWindow 绘制光标圆环失败');
+
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        return true;
+      } finally {
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
+    /**
+     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底圆角 pill 控制者名牌，不抢焦点、完全鼠标穿透。
+     */
+    renderBadgeOverlay(
+      hwnd,
+      {
+        x = 0,
+        y = 0,
+        width,
+        height = 22,
+        text = '',
+        colorRgb = [37, 99, 235],
+        bgColorRgb = [24, 24, 28],
+        textColorRgb = [255, 255, 255],
+        alpha = 235,
+      } = {}
+    ) {
+      const api = getApi();
+      const cleanText = typeof text === 'string' ? text.trim() : '';
+      const measured = measureBadgeSize(cleanText, { height });
+      const w = Math.floor(width ?? measured.width);
+      const h = Math.floor(height ?? measured.height);
+      const px = Math.floor(x);
+      const py = Math.floor(y);
+      if (!hwnd || !cleanText || w <= 0 || h <= 0) {
+        if (hwnd) api.user32.ShowWindow(hwnd, SW_HIDE);
+        return false;
+      }
+
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      try {
+        const textMask = rasterizeBadgeTextMaskGDI(api, screenDC, {
+          width: w,
+          height: h,
+          text: cleanText,
+        });
+        const pixels = buildBadgePixelsBGRA({
+          width: w,
+          height: h,
+          text: cleanText,
+          colorRgb,
+          bgColorRgb,
+          textColorRgb,
+          alpha,
+          textMask,
+        });
+
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+
+        const bmi = {
+          bmiHeader: {
+            biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: w * h * 4,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+          },
+          bmiColors: [0],
+        };
+
+        const bitsOut = [0];
+        hBitmap = api.gdi32.CreateDIBSection(screenDC, bmi, DIB_RGB_COLORS, bitsOut, 0, 0);
+        if (!hBitmap) throw new Error('CreateDIBSection 创建名牌位图失败');
+
+        const copied = api.gdi32.SetDIBits(screenDC, hBitmap, 0, h, pixels, bmi, DIB_RGB_COLORS);
+        if (copied === 0) throw new Error('SetDIBits 写入名牌像素失败');
+
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: 255,
+          AlphaFormat: AC_SRC_ALPHA,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: px, y: py },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制控制者名牌失败');
 
         api.user32.SetWindowPos(
           hwnd,

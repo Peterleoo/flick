@@ -9,9 +9,12 @@ import {
   DEFAULT_INDICATOR_IDLE_TIMEOUT_MS,
   detectTailscaleAddress,
   isAllowedBindAddress,
+  isProcessAllowed,
   loadConfig,
   loadOrCreateToken,
+  parseAppAllowlist,
   parseSensitivePatterns,
+  rotateToken,
 } from '../src/config.mjs';
 import { createNative } from '../src/native.mjs';
 import { createUiaProvider } from '../src/uia.mjs';
@@ -193,7 +196,43 @@ test('loadConfig 支持 DESKTOP_HAND_SENSITIVE_PATTERNS 与 --sensitive-patterns
   assert.throws(() => parseSensitivePatterns(['ok', 42]), /非法 sensitivePatterns 配置/);
 });
 
-test('loadOrCreateToken 首次生成并持久化，再次读取保持不变', () => {
+test('loadConfig 支持 DESKTOP_HAND_APP_ALLOWLIST 与 --app-allowlist 及 isProcessAllowed 校验', () => {
+  const baseEnv = { DESKTOP_HAND_BIND: '127.0.0.1' };
+
+  // 默认空清单（不限制）
+  const defCfg = loadConfig({ env: baseEnv, argv: [] });
+  assert.deepEqual(defCfg.appAllowlist, []);
+  assert.equal(isProcessAllowed('anything.exe', defCfg.appAllowlist), true);
+  assert.equal(isProcessAllowed('', defCfg.appAllowlist), true);
+
+  // 环境变量逗号分隔，自动去空白与大小写/.exe 去重
+  const envCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_APP_ALLOWLIST: ' notepad.exe , Code , NOTEPAD , , WeChat.exe ' },
+    argv: [],
+  });
+  assert.deepEqual(envCfg.appAllowlist, ['notepad.exe', 'Code', 'WeChat.exe']);
+
+  // CLI 优先于环境变量，支持重复传参
+  const cliCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_APP_ALLOWLIST: 'fromEnv.exe' },
+    argv: ['--app-allowlist', 'chrome.exe,Edge', '--app-allowlist', 'notepad'],
+  });
+  assert.deepEqual(cliCfg.appAllowlist, ['chrome.exe', 'Edge', 'notepad']);
+
+  // isProcessAllowed 大小写不敏感且容忍 .exe 后缀差异；非空清单拒绝空进程名
+  assert.equal(isProcessAllowed('CHROME.EXE', cliCfg.appAllowlist), true);
+  assert.equal(isProcessAllowed('chrome', cliCfg.appAllowlist), true);
+  assert.equal(isProcessAllowed('edge.exe', cliCfg.appAllowlist), true);
+  assert.equal(isProcessAllowed('notepad.exe', cliCfg.appAllowlist), true);
+  assert.equal(isProcessAllowed('powershell.exe', cliCfg.appAllowlist), false);
+  assert.equal(isProcessAllowed('', cliCfg.appAllowlist), false);
+
+  // 非法类型报错
+  assert.throws(() => parseAppAllowlist(123), /非法 appAllowlist 配置/);
+  assert.throws(() => parseAppAllowlist(['ok', 42]), /非法 appAllowlist 配置/);
+});
+
+test('loadOrCreateToken 首次生成并持久化，再次读取保持不变；rotateToken 轮换并保留权限', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-token-'));
   try {
     const tokenFile = path.join(dir, 'token.txt');
@@ -204,6 +243,17 @@ test('loadOrCreateToken 首次生成并持久化，再次读取保持不变', ()
     const second = loadOrCreateToken(tokenFile);
     assert.equal(second.created, false);
     assert.equal(second.token, first.token);
+
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tokenFile, 0o600);
+    }
+    const rotated = rotateToken(tokenFile);
+    assert.equal(rotated.token.length, 64);
+    assert.notEqual(rotated.token, first.token);
+    assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), rotated.token);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

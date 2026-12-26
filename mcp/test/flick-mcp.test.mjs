@@ -18,7 +18,14 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { loadToken, PROTOCOL_VERSION, SERVER_INFO } from '../flick-mcp.mjs';
+import {
+  CONTROLLER_HEADER,
+  DEFAULT_CONTROLLER,
+  loadToken,
+  PROTOCOL_VERSION,
+  resolveControllerName,
+  SERVER_INFO,
+} from '../flick-mcp.mjs';
 
 const MCP_ENTRY = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'flick-mcp.mjs');
 
@@ -37,6 +44,7 @@ async function startStubDaemon({ expectedToken, onRequest } = {}) {
       method: req.method,
       url: req.url,
       authorization: req.headers.authorization ?? '',
+      controller: req.headers['x-flick-controller'],
       body,
     };
     requests.push(record);
@@ -340,6 +348,13 @@ describe('Flick MCP server', () => {
       });
       assert.equal(resumeRes.result.isError, false);
       assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
+
+      // 确认全部转发请求默认携带 X-Flick-Controller: antigravity
+      assert.equal(CONTROLLER_HEADER, 'X-Flick-Controller');
+      assert.equal(DEFAULT_CONTROLLER, 'antigravity');
+      for (const req of stub.requests) {
+        assert.equal(req.controller, 'antigravity');
+      }
 
       // 确认 token 从未泄露到 stdout 或 stderr
       assert.equal(client.rawStdoutLines.join('\n').includes(token), false);
@@ -703,6 +718,55 @@ describe('Flick MCP server', () => {
       }
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('X-Flick-Controller 默认发送 antigravity，并支持 FLICK_CONTROLLER 环境变量配置改名', async () => {
+    assert.equal(resolveControllerName({}), 'antigravity');
+    assert.equal(resolveControllerName({ FLICK_CONTROLLER: '   ' }), 'antigravity');
+    assert.equal(resolveControllerName({ FLICK_CONTROLLER: '  My-Agent  ' }), 'my-agent');
+    assert.equal(resolveControllerName({}, 'Muse'), 'muse');
+    assert.equal(resolveControllerName({}, ''), '');
+
+    const token = 'secret-controller-header-token';
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest() {
+        return { statusCode: 200, body: { ok: true, controls: [] } };
+      },
+    });
+
+    const clientDefault = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+      FLICK_CONTROLLER: undefined,
+    });
+    const clientRenamed = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+      FLICK_CONTROLLER: 'Peter-Bot',
+    });
+
+    try {
+      const r1 = await clientDefault.request('tools/call', {
+        name: 'flick_observe',
+        arguments: {},
+      });
+      assert.equal(r1.result.isError, false);
+      assert.equal(stub.requests[0].controller, 'antigravity');
+
+      const r2 = await clientRenamed.request('tools/call', {
+        name: 'flick_act',
+        arguments: { actions: [{ type: 'wait', ms: 1 }] },
+      });
+      assert.equal(r2.result.isError, false);
+      assert.equal(stub.requests[1].controller, 'peter-bot');
+    } finally {
+      await clientDefault.close();
+      await clientRenamed.close();
+      await stub.close();
     }
   });
 

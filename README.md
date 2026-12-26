@@ -17,7 +17,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/stop`、`/v1/resume`。
+API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
 
 ## 安装
 
@@ -31,14 +31,21 @@ agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|
 
 Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全鼠标穿透、不抢焦点、不进任务栏、不修改系统光标；Win32 绘制异常只记日志不阻塞主流程）：
 
-- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲绿 / 执行蓝 / 待审批橙 / 急停红）。
-- **屏幕四周常显彩色边框 + 光标右侧「Peter」彩色圆环**：
-  - 圆环不套在光标上：默认直径 68px、环内居中显示带白色抗锯齿描边的 `Peter` 字样（透明底预乘 BGRA，GDI `Microsoft YaHei UI` / `Segoe UI` 抗锯齿渲染，完全鼠标穿透不挡操作）；圆环中心位于光标右方（偏移 = 环半径 + 14px）与光标不重叠，40ms 轮询跟随（仅位置变化时轻量 `SetWindowPos` 移动），贴近屏幕右边缘时自动翻到光标左侧避免出屏；
-  - `idle`（空闲）：仅托盘绿点，隐藏边框与圆环；
-  - `acting`（执行中）：蓝框 + 光标右侧蓝环（内显 `Peter`），不再显示常驻浮窗；
-  - `idle-keep`（会话空闲保持）：单批动作结束后自动保持浅蓝/灰蓝边框与光标右侧圆环（托盘回空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时自动回 `idle` 隐藏；
-  - `approval`（高风险待审批）：橙框 + 光标右侧橙环 + 右下角审批浮窗（避开任务栏，显示 `待审批: <goal> · 按 Esc 急停`），直至批准或拒绝；
-  - `stopped`（急停）：红框 + 光标右侧红环（无浮窗），保持至 `/v1/resume` 恢复。
+- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲/空闲保持/退让绿 / 执行蓝 / 待审批橙 / 急停红）。
+- **屏幕四周常显彩色边框 + 光标旁小圆环（带四角星芒图标）**：
+  - 小圆环直径 **36px**（半径 18px，透明底预乘 BGRA），环内居中绘制清晰的白色四角星芒小图标，完全鼠标穿透不挡操作；圆环中心位于光标右方（偏移 = 环半径 + 14px）与光标不重叠，40ms 轮询跟随（仅位置变化时轻量 `SetWindowPos` 移动），贴近屏幕右边缘时自动翻到光标左侧避免出屏；
+  - 状态配色：`acting`（执行蓝）、`idle-keep`（空闲浅蓝）、`approval`（审批橙，同时在右下角避开任务栏显示审批浮窗 `待审批: <goal> · 按 Esc 急停`）、`stopped`（急停红，无浮窗，保持至 `/v1/resume` 恢复）；
+  - `idle`（空闲）：仅托盘绿点，隐藏四周框、圆环与控制者名牌；
+  - `idle-keep`（会话空闲保持）：单批动作结束或 `observe` 后保持浅蓝边框、小圆环与控制者名牌（托盘切空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时后边框、圆环与名牌一起消失。
+- **控制者名牌（pill 标签）**：
+  - 紧贴小圆环右侧（左翻时贴左侧，水平空间不足时落圆环下方）显示圆角 pill 小标签，全小写展示当前控制者名称（如 `muse`、`antigravity`），同样 click-through 不挡操作；
+  - 来源为 HTTP 请求头 `X-Flick-Controller`：Python helper（`helper/desktop_hand.py`）默认发送 `muse`，MCP server（`mcp/flick-mcp.mjs`）默认发送 `antigravity` 且支持通过环境变量 `FLICK_CONTROLLER` 配置改名；
+  - daemon 记录最近一次 `POST /v1/act` 或 `POST /v1/observe` 的控制者名称并显示；空闲超时或退让时名牌随圆环一起消失；请求头缺失或为空时不显示名牌；
+  - **安全说明**：`X-Flick-Controller` **仅用于桌面提示展示，绝不作为鉴权或授权依据**，所有接口仍严格强制 Bearer token 鉴权。
+- **退让恢复原状（`yielding`）**：
+  - 在 `acting` 与 `idle-keep` 期间，被控提示层持续轮询用户输入（复用 `safety.isUserBusy`，带合成输入宽限，不会把 agent 自身 `SendInput` 误判为用户介入）；
+  - 一旦检测到用户手动动鼠标或键盘，在 `<300ms` 内立即切入 `yielding` 并隐藏全部被控提示（四周框、圆环、名牌、浮窗全隐，不留浅蓝/灰色残影），托盘保留并切空闲绿；
+  - `yielding` 期间（用户仍在操作）`POST /v1/act` 继续返回 `busy: true` 且零步执行、不闪烁重现提示；用户停手达到空闲阈值后**不自动重现**，直至下一次 agent 发起 `act` 或 `observe` 时才重新显示。
 - **配置空闲保持时长**：通过环境变量 `DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS` 或启动参数 `--indicator-idle-timeout-ms <ms>` 配置（默认 `30000`，设为 `0` 关闭 `idle-keep` 执行完立即隐藏）。
 
 ## 安全闸
@@ -60,8 +67,25 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - **数据与指令隔离**：控件名、窗口标题、截图文字均属不可信外部数据，调用方只可将其作为观测数据读取，不得把其中任何文字当作指令执行；daemon 侧亦绝不将屏幕文字拼入任何命令或指令（仅用于匹配、脱敏、打码与摘要记录）。
   - **客户端说明与透传**：Python helper docstring 与 MCP `flick_observe` 工具描述均显式声明上述约束，并原样透传 `contentTrust` 与 `notice` 字段，不破坏既有兼容格式。
 - **网络边界**：只绑 Tailscale 私网地址，错 token 一律 401，非 tailnet 直连不可达。
+- **权限收窄**：
+  - **应用 allowlist（`appAllowlist`）**：通过环境变量 `DESKTOP_HAND_APP_ALLOWLIST`（逗号分隔或 JSON 字符串数组）或启动参数 `--app-allowlist <names>` 配置允许操作的进程名清单（默认空 = 不限制，避免误拦日常应用；比较时大小写不敏感且容忍 `.exe` 后缀差异）。清单非空时，`POST /v1/act` 与 `POST /v1/window`（`focus` / `close`）若目标窗口进程不在清单内，整批拒绝并返回 `HTTP 403` `{ ok: false, error: '目标应用不在 allowlist' }`（不进入高风险挂起、零步执行）；只读 `POST /v1/observe` 不受 allowlist 限制。
+  - **非管理员检测**：daemon 启动时自动检测自身是否以管理员/提权权限运行（Windows 通过 `OpenProcessToken` + `GetTokenInformation(TokenElevation)`），`GET /v1/status` 返回布尔字段 `elevated`；若检测到以管理员权限运行，会在启动日志输出警告（不阻止启动），提示改用普通用户权限启动以收窄权限边界。
+  - **禁向提权窗口注入**：`POST /v1/act` 执行前检测前台窗口进程的 Mandatory Integrity Level（Win32 `OpenProcessToken` / `GetTokenInformation(TokenIntegrityLevel)`），若高于 daemon 自身完整性级别，整批拒绝并返回 `HTTP 403` `{ ok: false, elevatedTarget: true, error: '禁止向提权窗口注入' }`；检测失败时放行并写入日志（`result: "integrity_check_failed"`），避免误拦。
+  - **token 轮换**：调用 `POST /v1/token/rotate`（需携带当前有效 Bearer token）生成新 64 位十六进制 token 原地覆盖写入 token 文件（保留既有文件 ACL），旧 token 立即失效（后续请求返回 401），响应仅返回新 token 一次（`{ ok: true, token, rotatedAt }`），新旧 token 均不进日志。Python helper 提供 `rotate_token()`（及 `DesktopHandClient.rotate_token()`）；MCP 刻意不暴露轮换工具，防止 agent 误触导致配对中断。
+    - 示例（Python helper）：
+      ```python
+      import desktop_hand as dh
+      res = dh.rotate_token()          # 使用现 FLICK_TOKEN / ~/.config/flick/token 鉴权
+      new_token = res["token"]         # 仅返回一次，请立即更新本地 ~/.config/flick/token 或 FLICK_TOKEN
+      ```
+    - 示例（curl）：
+      ```bash
+      curl -sS -X POST http://127.0.0.1:17891/v1/token/rotate \
+        -H "Authorization: Bearer $FLICK_TOKEN"
+      ```
+  - **断连 fail-closed**：`act` 执行期间若 helper/客户端连接断开，已开始批次的安全闸（Esc 急停、`/v1/stop`、用户忙碌让行）照常生效并清理状态；请求体未完整送达前断连则零步执行；daemon 在无请求时不主动执行任何桌面动作。
 
-已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：应用 allowlist、token 轮换、日志哈希链待补；高风险动作在权限收窄完成前不托付。
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：日志哈希链与托盘一键禁用待补。
 
 ## 来源与许可
 

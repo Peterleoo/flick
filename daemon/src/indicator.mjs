@@ -1,7 +1,16 @@
-// 被控提示模块：系统托盘图标 + 屏幕四边常显彩色边框 + 光标跟随彩色圆环 + 高风险审批浮窗
+// 被控提示模块：系统托盘图标 + 屏幕四边常显彩色边框 + 光标跟随小圆环（内置四角星芒图标）+ 控制者名牌 pill + 高风险审批浮窗 + 用户输入退让
 // 纯状态机与视图计算逻辑与 Win32 调用彻底分离，便于单测；所有 Win32 异常只记日志绝不抛错。
 
-export const INDICATOR_STATES = Object.freeze(['idle', 'idle-keep', 'acting', 'approval', 'stopped']);
+import { measureBadgeSize } from './native.mjs';
+
+export const INDICATOR_STATES = Object.freeze([
+  'idle',
+  'idle-keep',
+  'acting',
+  'approval',
+  'stopped',
+  'yielding',
+]);
 
 const INDICATOR_STATE_SET = new Set(INDICATOR_STATES);
 
@@ -18,13 +27,18 @@ export const OVERLAY_EX_STYLE =
   WS_EX.LAYERED | WS_EX.TRANSPARENT | WS_EX.TOPMOST | WS_EX.TOOLWINDOW | WS_EX.NOACTIVATE;
 
 export const DEFAULT_BORDER_THICKNESS_PX = 4;
-export const DEFAULT_RING_RADIUS_PX = 34; // 直径 68px（64-76px 区间，容纳环内居中「Peter」字样）
-export const DEFAULT_RING_THICKNESS_PX = 4;
+export const DEFAULT_RING_RADIUS_PX = 18; // 直径 36px
+export const DEFAULT_RING_THICKNESS_PX = 3;
 export const DEFAULT_RING_PADDING_PX = 2;
 export const DEFAULT_RING_OFFSET_GAP_PX = 14; // 圆环中心相对光标水平偏移 = 环半径 + 14px，与光标不重叠
-export const DEFAULT_RING_LABEL = 'Peter';
+export const DEFAULT_RING_ICON = 'sparkle'; // 环内白色居中四角星芒小图标
+export const DEFAULT_BADGE_HEIGHT_PX = 22;
+export const DEFAULT_BADGE_GAP_PX = 6;
+export const MAX_CONTROLLER_NAME_LENGTH = 24;
+export const CONTROLLER_HEADER_NAME = 'x-flick-controller';
 export const DEFAULT_INDICATOR_IDLE_TIMEOUT_MS = 30000;
 export const DEFAULT_CURSOR_POLL_INTERVAL_MS = 40;
+export const DEFAULT_USER_INPUT_POLL_INTERVAL_MS = 80; // <300ms 退让消失延迟
 export const DEFAULT_MAX_GOAL_LENGTH = 48;
 export const MAX_TRAY_TOOLTIP_LENGTH = 127; // NOTIFYICONDATAW.szTip 最大 127 个 UTF-16 字符 + '\0'
 
@@ -35,9 +49,34 @@ export const INDICATOR_COLORS = Object.freeze({
   acting: Object.freeze([37, 99, 235]), // 蓝色：执行中
   approval: Object.freeze([249, 115, 22]), // 橙色：高风险等待审批
   stopped: Object.freeze([239, 68, 68]), // 红色：急停
+  ringIcon: Object.freeze([255, 255, 255]), // 环内四角星芒图标白字
+  badgeBg: Object.freeze([24, 24, 28]), // 控制者名牌 pill 深色底
+  badgeText: Object.freeze([255, 255, 255]), // 控制者名牌 pill 白字
   bannerBg: Object.freeze([24, 24, 28]), // 审批浮窗深色底
   bannerText: Object.freeze([255, 255, 255]), // 审批浮窗白字
 });
+
+/**
+ * 规范化控制者名称（来自 X-Flick-Controller 请求头，仅作展示不作鉴权）：
+ * 去控制字符、压缩空白、全小写、限长；缺失或空白返回空串（表示不显示名牌）。
+ */
+export function normalizeControllerName(raw, maxLen = MAX_CONTROLLER_NAME_LENGTH) {
+  let value = raw;
+  if (Array.isArray(value)) {
+    value = value.find((entry) => typeof entry === 'string' && entry.trim().length > 0) ?? '';
+  }
+  if (typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return '';
+  const limit = Math.max(1, Math.floor(maxLen));
+  const chars = Array.from(cleaned);
+  if (chars.length <= limit) return cleaned;
+  return chars.slice(0, limit).join('');
+}
 
 /**
  * 清洗并按 Unicode 码点截断 goal 文本（不拆断 emoji 代理对）。
@@ -71,9 +110,9 @@ export function clampTrayTooltip(text, maxUnits = MAX_TRAY_TOOLTIP_LENGTH) {
 
 /**
  * 生成右下角浮窗文案。
- * 浮窗已简化为仅在高风险挂起审批时显示：
+ * 浮窗仅在高风险挂起审批时显示：
  * - approval：提示待审批 + goal +「按 Esc 急停」
- * - acting / idle / idle-keep / stopped：空串（不显示浮窗）
+ * - acting / idle / idle-keep / stopped / yielding：空串（不显示浮窗）
  */
 export function formatBannerText(state, goal = '', maxGoalLength = DEFAULT_MAX_GOAL_LENGTH) {
   if (state !== 'approval') return '';
@@ -83,7 +122,7 @@ export function formatBannerText(state, goal = '', maxGoalLength = DEFAULT_MAX_G
 
 /**
  * 生成系统托盘 tooltip 文案（覆盖空闲/执行中/待审批/急停，限长 127 UTF-16 码元）。
- * idle-keep 时托盘保持现有空闲状态显示。
+ * idle-keep / yielding 时托盘保持空闲状态显示。
  */
 export function formatTrayTooltip(state, goal = '') {
   const shortGoal = truncateGoal(goal, 64);
@@ -100,7 +139,7 @@ export function formatTrayTooltip(state, goal = '') {
 }
 
 /**
- * 纯函数：根据状态和 goal 计算完整的提示视图模型（托盘 + 四周框 + 光标圆环 + 审批浮窗）。
+ * 纯函数：根据状态、goal 与控制者名称计算完整的提示视图模型（托盘 + 四周框 + 光标圆环 + 控制者名牌 + 审批浮窗）。
  */
 export function computeIndicatorView(
   state,
@@ -111,24 +150,33 @@ export function computeIndicatorView(
     ringRadius = DEFAULT_RING_RADIUS_PX,
     ringThickness = DEFAULT_RING_THICKNESS_PX,
     ringOffsetGap = DEFAULT_RING_OFFSET_GAP_PX,
-    ringLabel = DEFAULT_RING_LABEL,
+    ringIcon = DEFAULT_RING_ICON,
+    controller = '',
+    badgeHeight = DEFAULT_BADGE_HEIGHT_PX,
+    badgeGap = DEFAULT_BADGE_GAP_PX,
   } = {}
 ) {
   if (!INDICATOR_STATE_SET.has(state)) {
     throw new RangeError(`非法指示器状态: "${String(state)}"`);
   }
   const cleanGoal = truncateGoal(goal, maxGoalLength);
-  const showSessionOverlay = state !== 'idle';
+  const cleanController = normalizeControllerName(controller);
+  const showSessionOverlay = state !== 'idle' && state !== 'yielding';
   const showBanner = state === 'approval';
-  const overlayColor = INDICATOR_COLORS[state];
-  const trayTone = state === 'idle-keep' ? 'idle' : state;
+  const showControllerBadge = showSessionOverlay && cleanController.length > 0;
+  const overlayColor = INDICATOR_COLORS[state] ?? INDICATOR_COLORS.idle;
+  const trayTone = state === 'idle-keep' || state === 'yielding' ? 'idle' : state;
   const trayColor = INDICATOR_COLORS[trayTone];
   const borderAlpha = state === 'idle-keep' ? 190 : 230;
   const ringAlpha = state === 'idle-keep' ? 195 : 235;
+  const badgeSize = showControllerBadge
+    ? measureBadgeSize(cleanController, { height: badgeHeight })
+    : { width: 0, height: 0 };
 
   return {
     state,
     goal: cleanGoal,
+    controller: cleanController,
     tray: {
       visible: true,
       tooltip: formatTrayTooltip(state, goal),
@@ -145,10 +193,24 @@ export function computeIndicatorView(
     cursorRing: {
       visible: showSessionOverlay,
       radiusPx: ringRadius,
+      diameterPx: ringRadius * 2,
       thicknessPx: ringThickness,
       offsetGapPx: ringOffsetGap,
-      label: typeof ringLabel === 'string' ? ringLabel : DEFAULT_RING_LABEL,
+      icon: typeof ringIcon === 'string' ? ringIcon : DEFAULT_RING_ICON,
+      iconColorRgb: INDICATOR_COLORS.ringIcon,
       colorRgb: overlayColor,
+      alpha: ringAlpha,
+      exStyle: OVERLAY_EX_STYLE,
+    },
+    controllerBadge: {
+      visible: showControllerBadge,
+      text: cleanController,
+      widthPx: badgeSize.width,
+      heightPx: badgeSize.height,
+      gapPx: badgeGap,
+      colorRgb: overlayColor,
+      bgColorRgb: INDICATOR_COLORS.badgeBg,
+      textColorRgb: INDICATOR_COLORS.badgeText,
       alpha: ringAlpha,
       exStyle: OVERLAY_EX_STYLE,
     },
@@ -185,7 +247,7 @@ export function computeBorderRects(screenRect, thickness = DEFAULT_BORDER_THICKN
 
 /**
  * 纯函数：根据光标物理坐标计算圆环 overlay 窗口矩形。
- * - 默认位于光标右方：圆环中心 X = cursorX + radius + offsetGap（默认半径 + 14px），与光标不重叠
+ * - 默认直径 36px（半径 18px），位于光标右方：圆环中心 X = cursorX + radius + offsetGap（默认半径 + 14px），与光标不重叠
  * - 当提供 screenRect 且右侧摆放会超出屏幕右边缘时，自动翻到光标左侧（中心 X = cursorX - radius - offsetGap）
  * - 支持负坐标多屏；提供 screenRect 时也会钳制垂直/极端边界避免出屏
  */
@@ -247,6 +309,66 @@ export function computeCursorRingRect(
 }
 
 /**
+ * 纯函数：计算控制者名牌 pill 标签位置（紧贴圆环右侧，左翻时贴左侧；水平空间不足时落圆环下方/上方，绝不遮挡光标与圆环）。
+ */
+export function computeControllerBadgeRect(
+  ringRect,
+  badgeSize,
+  { gap = DEFAULT_BADGE_GAP_PX, screenRect = null } = {}
+) {
+  const rx = Math.floor(ringRect?.x ?? 0);
+  const ry = Math.floor(ringRect?.y ?? 0);
+  const rw = Math.max(0, Math.floor(ringRect?.width ?? 0));
+  const rh = Math.max(0, Math.floor(ringRect?.height ?? 0));
+  const bw = Math.max(0, Math.floor(badgeSize?.width ?? 0));
+  const bh = Math.max(0, Math.floor(badgeSize?.height ?? 0));
+  const g = Math.max(0, Math.floor(Number.isFinite(gap) ? gap : DEFAULT_BADGE_GAP_PX));
+
+  const hasScreenBounds =
+    Boolean(screenRect) &&
+    Number.isFinite(screenRect.width) &&
+    screenRect.width > 0 &&
+    Number.isFinite(screenRect.height) &&
+    screenRect.height > 0;
+
+  const screenLeft = hasScreenBounds ? Math.floor(Number.isFinite(screenRect.x) ? screenRect.x : 0) : -Infinity;
+  const screenTop = hasScreenBounds ? Math.floor(Number.isFinite(screenRect.y) ? screenRect.y : 0) : -Infinity;
+  const screenRight = hasScreenBounds ? screenLeft + Math.floor(screenRect.width) : Infinity;
+  const screenBottom = hasScreenBounds ? screenTop + Math.floor(screenRect.height) : Infinity;
+
+  const preferLeft = ringRect?.side === 'left';
+  let placement = preferLeft ? 'left' : 'right';
+  let x = preferLeft ? rx - g - bw : rx + rw + g;
+  let y = ry + Math.round((rh - bh) / 2);
+
+  if (hasScreenBounds) {
+    const horizontalOverflow = preferLeft ? x < screenLeft : x + bw > screenRight;
+    if (horizontalOverflow) {
+      placement = 'bottom';
+      x = rx + Math.round((rw - bw) / 2);
+      y = ry + rh + g;
+      if (y + bh > screenBottom) {
+        placement = 'top';
+        y = ry - g - bh;
+      }
+    }
+
+    const maxX = Math.max(screenLeft, screenRight - bw);
+    const maxY = Math.max(screenTop, screenBottom - bh);
+    x = Math.max(screenLeft, Math.min(x, maxX));
+    y = Math.max(screenTop, Math.min(y, maxY));
+  }
+
+  return {
+    x,
+    y,
+    width: bw,
+    height: bh,
+    placement,
+  };
+}
+
+/**
  * 纯函数：计算右下角小浮窗位置（位于 workArea 内，自动避开任务栏）。
  */
 export function computeBannerPosition(workArea, bannerWidth, bannerHeight, margin = 16) {
@@ -266,25 +388,33 @@ export function computeBannerPosition(workArea, bannerWidth, bannerHeight, margi
 /**
  * 创建被控提示器实例。
  * - 启动即尝试注册托盘图标（空闲状态）
- * - setState(state, goal, opts) 驱动状态机并同步托盘、四周边框、光标圆环与审批浮窗
- *   - acting -> idle 自动转入 idle-keep（边框与光标圆环保持浅蓝/灰蓝），超时 indicatorIdleTimeoutMs 后回 idle 消失
+ * - setState(state, goal, opts) 驱动状态机并同步托盘、四周边框、光标小圆环、控制者名牌 pill 与审批浮窗
+ *   - acting -> idle 自动转入 idle-keep（边框/圆环/名牌保持浅蓝），超时 indicatorIdleTimeoutMs 后回 idle 全隐
  *   - idle-keep 期间新动作重置计时
- *   - approval 保持橙框 + 橙环 + 审批浮窗直至审批结束
- *   - stopped 保持红框 + 红环直至 resume（无浮窗）
+ *   - 退让恢复原状：在 acting / idle-keep 期间按 userInputPollIntervalMs（默认 80ms < 300ms）轮询用户输入；
+ *     检测到非合成用户输入立即切 yielding、隐藏全部 overlay（无灰色残影）、托盘切空闲绿，且用户停手后不自动重现，
+ *     直至下一次 agent 动作（act / observe）才重新显示
+ *   - approval 保持橙框 + 橙环 + 名牌 + 审批浮窗直至审批结束
+ *   - stopped 保持红框 + 红环 + 名牌直至 resume（无浮窗）
  * - dispose() 清理托盘图标、overlay 窗口与所有定时器（幂等）
  * - 所有 Win32 失败只记录日志，绝不向调用方抛错
  */
 export function createIndicator({
   native = null,
+  safety = null,
+  isUserBusy = null,
   logger = console,
   maxGoalLength = DEFAULT_MAX_GOAL_LENGTH,
   borderThickness = DEFAULT_BORDER_THICKNESS_PX,
   ringRadius = DEFAULT_RING_RADIUS_PX,
   ringThickness = DEFAULT_RING_THICKNESS_PX,
   ringOffsetGap = DEFAULT_RING_OFFSET_GAP_PX,
-  ringLabel = DEFAULT_RING_LABEL,
+  ringIcon = DEFAULT_RING_ICON,
+  badgeHeight = DEFAULT_BADGE_HEIGHT_PX,
+  badgeGap = DEFAULT_BADGE_GAP_PX,
   indicatorIdleTimeoutMs = DEFAULT_INDICATOR_IDLE_TIMEOUT_MS,
   cursorPollIntervalMs = DEFAULT_CURSOR_POLL_INTERVAL_MS,
+  userInputPollIntervalMs = DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
   pumpIntervalMs = 200,
   trayId = 1,
   setTimeoutFn = setTimeout,
@@ -295,31 +425,46 @@ export function createIndicator({
       ? Math.floor(indicatorIdleTimeoutMs)
       : DEFAULT_INDICATOR_IDLE_TIMEOUT_MS;
 
-  const viewOpts = {
+  const baseViewOpts = {
     maxGoalLength,
     borderThickness,
     ringRadius,
     ringThickness,
     ringOffsetGap,
-    ringLabel,
+    ringIcon,
+    badgeHeight,
+    badgeGap,
   };
 
   let currentState = 'idle';
   let currentGoal = '';
-  let currentView = computeIndicatorView('idle', '', viewOpts);
+  let currentController = '';
+  let currentView = computeIndicatorView('idle', '', { ...baseViewOpts, controller: '' });
   let disposed = false;
+
+  let userBusyChecker =
+    typeof isUserBusy === 'function'
+      ? isUserBusy
+      : safety && typeof safety.isUserBusy === 'function'
+        ? () => safety.isUserBusy()
+        : null;
 
   let trayHandle = null;
   let borderHwnds = null; // 4 个边窗句柄 [top, bottom, left, right]
   let ringHwnd = 0; // 光标圆环分层窗句柄
+  let badgeHwnd = 0; // 控制者名牌 pill 分层窗句柄（按需创建）
   let bannerHwnd = 0; // 审批浮窗句柄（仅 approval 按需创建）
   let pumpTimer = null;
   let cursorTimer = null;
+  let userInputTimer = null;
   let idleTimer = null;
 
   let lastRingStyleKey = null;
   let lastRingPos = null;
+  let lastRingRect = null;
   let lastRingBounds = null;
+  let lastBadgeStyleKey = null;
+  let lastBadgePos = null;
   let cursorPollErrLogged = false;
 
   function logWarn(msg) {
@@ -343,6 +488,13 @@ export function createIndicator({
       }
       return null;
     }
+  }
+
+  function buildView(state, goal) {
+    return computeIndicatorView(state, goal, {
+      ...baseViewOpts,
+      controller: currentController,
+    });
   }
 
   function startPumpIfNeeded() {
@@ -404,6 +556,40 @@ export function createIndicator({
     }
   }
 
+  function stopUserInputPolling() {
+    if (userInputTimer) {
+      clearInterval(userInputTimer);
+      userInputTimer = null;
+    }
+  }
+
+  function isYieldableState(state) {
+    return state === 'acting' || state === 'idle-keep';
+  }
+
+  function checkAndYieldIfUserBusy() {
+    if (disposed || !userBusyChecker || !isYieldableState(currentState)) return false;
+    const res = safeCall('isUserBusy', () => userBusyChecker(), { silent: true });
+    const busy = typeof res === 'boolean' ? res : Boolean(res?.busy);
+    if (!busy) return false;
+    clearIdleTimer();
+    applyState('yielding', '');
+    return true;
+  }
+
+  function startUserInputPollingIfNeeded() {
+    if (userInputTimer || disposed) return;
+    if (!userBusyChecker) return;
+    if (!isYieldableState(currentState)) return;
+    if (!(userInputPollIntervalMs > 0)) return;
+    userInputTimer = setInterval(() => {
+      checkAndYieldIfUserBusy();
+    }, userInputPollIntervalMs);
+    if (typeof userInputTimer.unref === 'function') {
+      userInputTimer.unref();
+    }
+  }
+
   function syncTray(view) {
     if (!native) return;
     if (!trayHandle) {
@@ -458,6 +644,27 @@ export function createIndicator({
     }
   }
 
+  function ensureBadgeWindow() {
+    if (!native || typeof native.createOverlayWindow !== 'function') return;
+    if (!badgeHwnd) {
+      const hwnd = safeCall('createOverlayWindow(controllerBadge)', () =>
+        native.createOverlayWindow({ exStyle: OVERLAY_EX_STYLE })
+      );
+      if (hwnd) {
+        badgeHwnd = hwnd;
+        startPumpIfNeeded();
+      }
+    }
+  }
+
+  function hideBadgeWindow() {
+    lastBadgeStyleKey = null;
+    lastBadgePos = null;
+    if (badgeHwnd && native && typeof native.hideOverlayWindow === 'function') {
+      safeCall('hideOverlayWindow(controllerBadge)', () => native.hideOverlayWindow(badgeHwnd));
+    }
+  }
+
   function ensureBannerWindow() {
     if (!native || typeof native.createOverlayWindow !== 'function') return;
     if (!bannerHwnd) {
@@ -479,8 +686,12 @@ export function createIndicator({
 
   function hideOverlays() {
     stopCursorPolling();
+    stopUserInputPolling();
     lastRingStyleKey = null;
     lastRingPos = null;
+    lastRingRect = null;
+    lastBadgeStyleKey = null;
+    lastBadgePos = null;
     if (!native || typeof native.hideOverlayWindow !== 'function') return;
     if (Array.isArray(borderHwnds)) {
       for (let i = 0; i < borderHwnds.length; i++) {
@@ -493,7 +704,85 @@ export function createIndicator({
     if (ringHwnd) {
       safeCall('hideOverlayWindow(cursorRing)', () => native.hideOverlayWindow(ringHwnd));
     }
+    if (badgeHwnd) {
+      safeCall('hideOverlayWindow(controllerBadge)', () => native.hideOverlayWindow(badgeHwnd));
+    }
     hideBannerWindow();
+  }
+
+  function syncControllerBadge(view, ringRect, { forceRedraw = false, fromPoll = false } = {}) {
+    if (disposed || !native) return;
+    if (!view.controllerBadge.visible || !ringRect) {
+      hideBadgeWindow();
+      return;
+    }
+
+    ensureBadgeWindow();
+    if (!badgeHwnd) return;
+
+    const badgeRect = computeControllerBadgeRect(
+      ringRect,
+      {
+        width: view.controllerBadge.widthPx,
+        height: view.controllerBadge.heightPx,
+      },
+      {
+        gap: view.controllerBadge.gapPx,
+        screenRect: lastRingBounds,
+      }
+    );
+
+    const styleKey = `${view.state}:${view.controllerBadge.text}:${view.controllerBadge.colorRgb.join(',')}:${view.controllerBadge.alpha}:${badgeRect.width}x${badgeRect.height}`;
+
+    if (
+      !forceRedraw &&
+      lastBadgeStyleKey === styleKey &&
+      lastBadgePos &&
+      lastBadgePos.x === badgeRect.x &&
+      lastBadgePos.y === badgeRect.y
+    ) {
+      return;
+    }
+
+    const silent = fromPoll && cursorPollErrLogged;
+    const needsRedraw =
+      forceRedraw ||
+      lastBadgeStyleKey !== styleKey ||
+      typeof native.moveOverlayWindow !== 'function';
+
+    if (needsRedraw) {
+      if (typeof native.renderBadgeOverlay !== 'function') return;
+      const ok = safeCall(
+        'renderBadgeOverlay',
+        () =>
+          native.renderBadgeOverlay(badgeHwnd, {
+            x: badgeRect.x,
+            y: badgeRect.y,
+            width: badgeRect.width,
+            height: badgeRect.height,
+            text: view.controllerBadge.text,
+            colorRgb: view.controllerBadge.colorRgb,
+            bgColorRgb: view.controllerBadge.bgColorRgb,
+            textColorRgb: view.controllerBadge.textColorRgb,
+            alpha: view.controllerBadge.alpha,
+          }),
+        { silent }
+      );
+      if (ok !== null && ok !== false) {
+        lastBadgeStyleKey = styleKey;
+        lastBadgePos = { x: badgeRect.x, y: badgeRect.y };
+      }
+      return;
+    }
+
+    const ok = safeCall(
+      'moveOverlayWindow(controllerBadge)',
+      () => native.moveOverlayWindow(badgeHwnd, { x: badgeRect.x, y: badgeRect.y }),
+      { silent }
+    );
+    if (ok !== null && ok !== false) {
+      lastBadgePos = { x: badgeRect.x, y: badgeRect.y };
+    }
   }
 
   function syncCursorRing(view, { forceRedraw = false, fromPoll = false } = {}) {
@@ -512,63 +801,67 @@ export function createIndicator({
       offsetGap: view.cursorRing.offsetGapPx,
       screenRect: lastRingBounds,
     });
-    const styleKey = `${view.state}:${view.cursorRing.colorRgb.join(',')}:${view.cursorRing.alpha}:${view.cursorRing.radiusPx}:${view.cursorRing.thicknessPx}:${view.cursorRing.label}:${rect.width}`;
+    lastRingRect = rect;
+    const styleKey = `${view.state}:${view.cursorRing.colorRgb.join(',')}:${view.cursorRing.alpha}:${view.cursorRing.radiusPx}:${view.cursorRing.thicknessPx}:${view.cursorRing.icon}:${rect.width}`;
 
-    if (
+    const ringUnchanged =
       !forceRedraw &&
       lastRingStyleKey === styleKey &&
       lastRingPos &&
       lastRingPos.x === rect.x &&
-      lastRingPos.y === rect.y
-    ) {
-      cursorPollErrLogged = false;
-      return;
-    }
+      lastRingPos.y === rect.y;
 
-    const needsRedraw =
-      forceRedraw ||
-      lastRingStyleKey !== styleKey ||
-      typeof native.moveOverlayWindow !== 'function';
+    if (!ringUnchanged) {
+      const needsRedraw =
+        forceRedraw ||
+        lastRingStyleKey !== styleKey ||
+        typeof native.moveOverlayWindow !== 'function';
 
-    if (needsRedraw) {
-      if (typeof native.renderRingOverlay !== 'function') return;
-      const ok = safeCall(
-        'renderRingOverlay',
-        () =>
-          native.renderRingOverlay(ringHwnd, {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            radius: view.cursorRing.radiusPx,
-            thickness: view.cursorRing.thicknessPx,
-            label: view.cursorRing.label,
-            colorRgb: view.cursorRing.colorRgb,
-            alpha: view.cursorRing.alpha,
-          }),
-        { silent }
-      );
-      if (ok !== null && ok !== false) {
-        lastRingStyleKey = styleKey;
-        lastRingPos = { x: rect.x, y: rect.y };
-        cursorPollErrLogged = false;
-      } else if (fromPoll) {
-        cursorPollErrLogged = true;
+      if (needsRedraw) {
+        if (typeof native.renderRingOverlay === 'function') {
+          const ok = safeCall(
+            'renderRingOverlay',
+            () =>
+              native.renderRingOverlay(ringHwnd, {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                radius: view.cursorRing.radiusPx,
+                thickness: view.cursorRing.thicknessPx,
+                icon: view.cursorRing.icon,
+                iconColorRgb: view.cursorRing.iconColorRgb,
+                colorRgb: view.cursorRing.colorRgb,
+                alpha: view.cursorRing.alpha,
+              }),
+            { silent }
+          );
+          if (ok !== null && ok !== false) {
+            lastRingStyleKey = styleKey;
+            lastRingPos = { x: rect.x, y: rect.y };
+            cursorPollErrLogged = false;
+          } else if (fromPoll) {
+            cursorPollErrLogged = true;
+          }
+        }
+      } else {
+        const ok = safeCall(
+          'moveOverlayWindow(cursorRing)',
+          () => native.moveOverlayWindow(ringHwnd, { x: rect.x, y: rect.y }),
+          { silent }
+        );
+        if (ok !== null && ok !== false) {
+          lastRingPos = { x: rect.x, y: rect.y };
+          cursorPollErrLogged = false;
+        } else if (fromPoll) {
+          cursorPollErrLogged = true;
+        }
       }
-      return;
+    } else {
+      cursorPollErrLogged = false;
     }
 
-    const ok = safeCall(
-      'moveOverlayWindow(cursorRing)',
-      () => native.moveOverlayWindow(ringHwnd, { x: rect.x, y: rect.y }),
-      { silent }
-    );
-    if (ok !== null && ok !== false) {
-      lastRingPos = { x: rect.x, y: rect.y };
-      cursorPollErrLogged = false;
-    } else if (fromPoll) {
-      cursorPollErrLogged = true;
-    }
+    syncControllerBadge(view, rect, { forceRedraw, fromPoll });
   }
 
   function syncOverlays(view) {
@@ -616,7 +909,7 @@ export function createIndicator({
       }
     }
 
-    // 光标圆环独立于 screenInfo，避免单点失败连带影响圆环
+    // 光标圆环与名牌独立于 screenInfo，避免单点失败连带影响圆环
     cursorPollErrLogged = false;
     syncCursorRing(view, { forceRedraw: true, fromPoll: false });
     startCursorPollingIfNeeded();
@@ -660,10 +953,17 @@ export function createIndicator({
   function applyState(nextState, goal = '') {
     currentState = nextState;
     currentGoal = typeof goal === 'string' ? goal : '';
-    currentView = computeIndicatorView(currentState, currentGoal, viewOpts);
+    currentView = buildView(currentState, currentGoal);
 
     syncTray(currentView);
     syncOverlays(currentView);
+
+    if (isYieldableState(currentState)) {
+      startUserInputPollingIfNeeded();
+    } else {
+      stopUserInputPolling();
+    }
+
     pumpOnce();
 
     return currentView;
@@ -674,14 +974,44 @@ export function createIndicator({
   pumpOnce();
 
   return {
-    setState(nextState, goal = '', { immediate = false } = {}) {
+    setController(rawController) {
+      if (disposed) return currentController;
+      const next = normalizeControllerName(rawController);
+      const changed = next !== currentController;
+      currentController = next;
+      currentView = buildView(currentState, currentGoal);
+      if (changed && currentView.cursorRing.visible) {
+        if (lastRingRect) {
+          syncControllerBadge(currentView, lastRingRect, { forceRedraw: true, fromPoll: false });
+        } else {
+          syncCursorRing(currentView, { forceRedraw: false, fromPoll: false });
+        }
+        pumpOnce();
+      }
+      return currentController;
+    },
+
+    setUserBusyChecker(fn) {
+      userBusyChecker = typeof fn === 'function' ? fn : null;
+      if (userBusyChecker && isYieldableState(currentState)) {
+        startUserInputPollingIfNeeded();
+      } else if (!userBusyChecker) {
+        stopUserInputPolling();
+      }
+    },
+
+    setState(nextState, goal = '', { immediate = false, controller } = {}) {
       if (disposed) return currentView;
       if (!INDICATOR_STATE_SET.has(nextState)) {
         logWarn(`忽略非法状态: "${String(nextState)}"`);
         return currentView;
       }
 
-      // acting 完成后转入 idle-keep，保持边框与光标圆环直至空闲超时
+      if (controller !== undefined) {
+        currentController = normalizeControllerName(controller);
+      }
+
+      // acting 完成后转入 idle-keep，保持边框/圆环/名牌直至空闲超时
       if (nextState === 'idle' && currentState === 'acting' && !immediate && idleTimeoutMs > 0) {
         const view = applyState('idle-keep', '');
         armIdleTimer();
@@ -694,9 +1024,39 @@ export function createIndicator({
         return view;
       }
 
-      // 新动作 / 审批挂起 / 急停 / 显式空闲均清除空闲保持计时器
+      // 新动作 / 审批挂起 / 急停 / 退让 / 显式空闲均清除空闲保持计时器
       clearIdleTimer();
       return applyState(nextState, goal);
+    },
+
+    /**
+     * 响应一次外部 observe 动作：更新控制者名牌；若当前为 idle/idle-keep/yielding 且启用空闲保持，则显示/刷新提示。
+     */
+    notifyObserve({ controller } = {}) {
+      if (disposed) return currentView;
+      if (controller !== undefined) {
+        currentController = normalizeControllerName(controller);
+      }
+      if (currentState === 'idle' || currentState === 'idle-keep' || currentState === 'yielding') {
+        if (idleTimeoutMs > 0) {
+          const view = applyState('idle-keep', '');
+          armIdleTimer();
+          return view;
+        }
+        currentView = buildView(currentState, currentGoal);
+        return currentView;
+      }
+      // 处于 acting / approval / stopped 时不覆盖主状态，仅同步名牌变更
+      currentView = buildView(currentState, currentGoal);
+      if (currentView.cursorRing.visible) {
+        if (lastRingRect) {
+          syncControllerBadge(currentView, lastRingRect, { forceRedraw: true, fromPoll: false });
+        } else {
+          syncCursorRing(currentView, { forceRedraw: false, fromPoll: false });
+        }
+        pumpOnce();
+      }
+      return currentView;
     },
 
     /**
@@ -707,10 +1067,18 @@ export function createIndicator({
       syncCursorRing(currentView, { forceRedraw: false, fromPoll: false });
     },
 
+    /**
+     * 主动触发一次用户输入退让检测（供测试或外部手动刷新使用）。
+     */
+    pollUserInputNow() {
+      return checkAndYieldIfUserBusy();
+    },
+
     getState() {
       return {
         state: currentState,
         goal: currentGoal,
+        controller: currentController,
         disposed,
         idleTimerActive: idleTimer !== null,
         view: currentView,
@@ -722,10 +1090,14 @@ export function createIndicator({
       disposed = true;
       clearIdleTimer();
       stopCursorPolling();
+      stopUserInputPolling();
       stopPump();
       lastRingStyleKey = null;
       lastRingPos = null;
+      lastRingRect = null;
       lastRingBounds = null;
+      lastBadgeStyleKey = null;
+      lastBadgePos = null;
 
       if (native && typeof native.destroyOverlayWindow === 'function') {
         if (Array.isArray(borderHwnds)) {
@@ -743,12 +1115,18 @@ export function createIndicator({
             native.destroyOverlayWindow(ringHwnd)
           );
         }
+        if (badgeHwnd) {
+          safeCall('destroyOverlayWindow(controllerBadge)', () =>
+            native.destroyOverlayWindow(badgeHwnd)
+          );
+        }
         if (bannerHwnd) {
           safeCall('destroyOverlayWindow(banner)', () => native.destroyOverlayWindow(bannerHwnd));
         }
       }
       borderHwnds = null;
       ringHwnd = 0;
+      badgeHwnd = 0;
       bannerHwnd = 0;
 
       if (trayHandle && native && typeof native.removeTrayIcon === 'function') {

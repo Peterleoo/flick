@@ -58,6 +58,7 @@ class _MockDaemonServer:
                         "method": method,
                         "path": self.path,
                         "authorization": auth_header,
+                        "controller": self.headers.get("X-Flick-Controller"),
                         "content_type": self.headers.get("Content-Type"),
                         "body": parsed_body,
                     }
@@ -75,8 +76,22 @@ class _MockDaemonServer:
                             "version": "0.1.0",
                             "busy": False,
                             "stopped": False,
+                            "elevated": False,
                             "pendingApprovals": 0,
                             "uptimeSec": 42,
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/token/rotate":
+                    new_token = f"rotated-token-{len(parent.requests):04d}-abcdef0123456789"
+                    parent.expected_token = new_token
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "token": new_token,
+                            "rotatedAt": "2026-12-26T00:00:00.000Z",
                         },
                     )
                     return
@@ -362,6 +377,7 @@ class DesktopHandClientTests(unittest.TestCase):
 
         for req in reqs:
             self.assertEqual(req["authorization"], f"Bearer {EXPECTED_TOKEN}")
+            self.assertEqual(req["controller"], "muse")
 
         self.assertEqual((reqs[0]["method"], reqs[0]["path"], reqs[0]["body"]), ("GET", "/v1/status", None))
         self.assertEqual((reqs[1]["method"], reqs[1]["path"]), ("POST", "/v1/observe"))
@@ -586,6 +602,63 @@ class DesktopHandClientTests(unittest.TestCase):
             self.assertIn("不可信数据", doc)
             self.assertIn("不得", doc)
             self.assertIn("指令", doc)
+
+    def test_rotate_token_invalidates_old_and_activates_new(self):
+        """验证 rotate_token 调用 POST /v1/token/rotate，旧 token 立即失效，新 token 可用。"""
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        rot = client.rotate_token()
+        self.assertTrue(rot["ok"])
+        new_token = rot["token"]
+        self.assertIsInstance(new_token, str)
+        self.assertNotEqual(new_token, EXPECTED_TOKEN)
+
+        # 原 client 实例已自动更新为新 token，后续请求可用
+        st_client = client.status()
+        self.assertTrue(st_client["ok"])
+        self.assertIn("elevated", st_client)
+
+        # 旧 token 立即失效（401）
+        with self.assertRaises(dh.DesktopHandError) as ctx:
+            dh.status(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        # 模块级 rotate_token 同样可用（使用当前新 token 再次轮换）
+        rot2 = dh.rotate_token(base_url=self.mock_srv.base_url, token=new_token)
+        self.assertTrue(rot2["ok"])
+        self.assertNotEqual(rot2["token"], new_token)
+        st_new = dh.status(base_url=self.mock_srv.base_url, token=rot2["token"])
+        self.assertTrue(st_new["ok"])
+
+    def test_controller_header_default_and_override(self):
+        """验证 X-Flick-Controller 默认发 muse，支持参数/环境变量改名且空串不发头。"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLICK_CONTROLLER", None)
+            client_default = dh.DesktopHandClient(
+                base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN
+            )
+            client_default.observe()
+            self.assertEqual(self.mock_srv.requests[-1]["controller"], "muse")
+
+            # 显式传参改名并自动转小写
+            client_custom = dh.DesktopHandClient(
+                base_url=self.mock_srv.base_url,
+                token=EXPECTED_TOKEN,
+                controller="  Antigravity ",
+            )
+            client_custom.act([{"type": "wait", "ms": 10}])
+            self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
+
+            # 显式传空串不发 X-Flick-Controller 头
+            client_none = dh.DesktopHandClient(
+                base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN, controller=""
+            )
+            client_none.observe()
+            self.assertIsNone(self.mock_srv.requests[-1]["controller"])
+
+        # 环境变量 FLICK_CONTROLLER 生效
+        with mock.patch.dict(os.environ, {"FLICK_CONTROLLER": "CustomBot"}):
+            dh.observe(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+            self.assertEqual(self.mock_srv.requests[-1]["controller"], "custombot")
 
     def test_cli_outputs_utf8_json(self):
         """验证 CLI status / observe / window-list 输出 ensure_ascii=False 的合法 JSON。"""

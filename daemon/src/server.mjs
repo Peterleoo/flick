@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
-import { assertAllowedBindAddress, DAEMON_VERSION } from './config.mjs';
+import { assertAllowedBindAddress, DAEMON_VERSION, rotateToken } from './config.mjs';
+import { CONTROLLER_HEADER_NAME, normalizeControllerName } from './indicator.mjs';
 import { verifyBearerToken } from './safety.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1MB
@@ -35,6 +37,7 @@ async function readJsonBody(req) {
 }
 
 function sendJson(res, statusCode, payload) {
+  if (res.destroyed || res.writableEnded) return;
   const data = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -49,6 +52,9 @@ function sendJson(res, statusCode, payload) {
  */
 export function createDaemonServer({
   token,
+  tokenFile = null,
+  rotateTokenFn = null,
+  elevated = false,
   version = DAEMON_VERSION,
   safety,
   observer,
@@ -59,6 +65,13 @@ export function createDaemonServer({
 } = {}) {
   if (typeof token !== 'string' || !token) {
     throw new Error('启动 HTTP 服务必须提供有效的 Bearer token');
+  }
+
+  let activeToken = token;
+
+  function extractControllerHeader(req) {
+    // X-Flick-Controller 仅用于被控提示名牌显示，绝不作鉴权用途
+    return normalizeControllerName(req?.headers?.[CONTROLLER_HEADER_NAME]);
   }
 
   function syncPostResolutionIndicator() {
@@ -79,7 +92,7 @@ export function createDaemonServer({
       const method = (req.method ?? 'GET').toUpperCase();
 
       // 全量强制 Bearer 鉴权；无 token 或错 token 一律 401，且绝不记录 token
-      if (!verifyBearerToken(req.headers.authorization, token)) {
+      if (!verifyBearerToken(req.headers.authorization, activeToken)) {
         sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
@@ -91,22 +104,60 @@ export function createDaemonServer({
           version,
           busy,
           stopped: Boolean(safety?.isStopped?.()),
+          elevated: Boolean(elevated),
           pendingApprovals: safety?.pendingCount?.() ?? 0,
           uptimeSec: Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000)),
         });
         return;
       }
 
+      if (method === 'POST' && pathname === '/v1/token/rotate') {
+        await readJsonBody(req);
+        let nextToken;
+        if (typeof rotateTokenFn === 'function') {
+          const out = await rotateTokenFn();
+          nextToken = typeof out === 'string' ? out : out?.token;
+        } else if (tokenFile) {
+          nextToken = rotateToken(tokenFile).token;
+        } else {
+          nextToken = crypto.randomBytes(32).toString('hex');
+        }
+        if (typeof nextToken !== 'string' || nextToken.length < 16) {
+          throw new HttpError(500, '生成新 token 失败');
+        }
+        activeToken = nextToken;
+        safety?.logAction({
+          tool: 'token:rotate',
+          result: 'ok',
+        });
+        sendJson(res, 200, {
+          ok: true,
+          token: activeToken,
+          rotatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/v1/observe') {
         const body = await readJsonBody(req);
+        const controller = extractControllerHeader(req);
         const obs = observer.observe(body);
+        indicator?.setController?.(controller);
+        if (
+          !safety?.isStopped?.() &&
+          (safety?.pendingCount?.() ?? 0) === 0 &&
+          !safety?.isUserBusy?.().busy
+        ) {
+          indicator?.notifyObserve?.({ controller });
+        }
         sendJson(res, 200, obs);
         return;
       }
 
       if (method === 'POST' && pathname === '/v1/act') {
         const body = await readJsonBody(req);
-        const result = await actRunner.execute(body, { approved: false });
+        const controller = extractControllerHeader(req);
+        const result = await actRunner.execute(body, { approved: false, controller });
         sendJson(res, result.statusCode, result.body);
         return;
       }
@@ -176,12 +227,19 @@ export function createDaemonServer({
           return;
         }
         if (pending.kind === 'act') {
-          const result = await actRunner.execute(pending.payload, { approved: true });
+          const result = await actRunner.execute(pending.payload, {
+            approved: true,
+            controller: pending.controller,
+          });
           sendJson(res, result.statusCode, result.body);
           return;
         }
         if (pending.kind === 'window') {
-          indicator?.setState('acting', pending.goal ?? '');
+          indicator?.setState(
+            'acting',
+            pending.goal ?? '',
+            pending.controller !== undefined ? { controller: pending.controller } : undefined
+          );
           try {
             const result = await windowManager.handle(pending.payload, { approved: true });
             sendJson(res, result.statusCode, result.body);

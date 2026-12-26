@@ -10,9 +10,17 @@ import {
 import { createObserver } from '../src/observe.mjs';
 import { SafetyManager } from '../src/safety.mjs';
 import { chunkUnicodeText, createInjector } from '../src/inject.mjs';
-import { KEYEVENTF, VK } from '../src/native.mjs';
+import { INTEGRITY_LEVEL, KEYEVENTF, VK } from '../src/native.mjs';
 
-function makeEnv({ initialControls = [], windowTitle = 'TestApp', windowProc = 'app.exe' } = {}) {
+function makeEnv({
+  initialControls = [],
+  windowTitle = 'TestApp',
+  windowProc = 'app.exe',
+  appAllowlist = [],
+  daemonIntegrityLevel,
+  targetIntegrityLevel,
+  integrityError = null,
+} = {}) {
   let controls = initialControls;
   let tick = 50000;
   let lastInput = 1000;
@@ -28,6 +36,18 @@ function makeEnv({ initialControls = [], windowTitle = 'TestApp', windowProc = '
     getTickCount: () => tick,
     getLastInputTime: () => lastInput,
     isKeyDown: (vk) => keysDown.has(vk),
+    ...(daemonIntegrityLevel !== undefined || targetIntegrityLevel !== undefined || integrityError
+      ? {
+          getCurrentProcessIntegrityLevel: () => {
+            if (integrityError === 'daemon') throw new Error('open daemon token failed');
+            return daemonIntegrityLevel ?? INTEGRITY_LEVEL.MEDIUM;
+          },
+          getProcessIntegrityLevel: () => {
+            if (integrityError === 'target') throw new Error('access denied');
+            return targetIntegrityLevel;
+          },
+        }
+      : {}),
     getForegroundWindow: () => ({
       hwnd: fgHwnd,
       pid: 999,
@@ -72,6 +92,7 @@ function makeEnv({ initialControls = [], windowTitle = 'TestApp', windowProc = '
     injector,
     safety,
     native,
+    appAllowlist,
     sleepFn: async () => {},
   });
 
@@ -674,4 +695,109 @@ test('dryRun 附带 expectCheck：相符与不符均返回风险汇报且不执�
   });
   assert.equal(env.sentBatches.length, 0);
   assert.equal(env.safety.pendingCount(), 0);
+});
+
+test('appAllowlist：空清单不限制，非空时命中放行、未命中整批拒绝 403', async () => {
+  // 1. 空清单不限制
+  const unrestricted = makeEnv({
+    windowProc: 'anyapp.exe',
+    appAllowlist: [],
+  });
+  const okUnrestricted = await unrestricted.actRunner.execute({
+    actions: [{ type: 'click', target: { x: 10, y: 20 } }],
+  });
+  assert.equal(okUnrestricted.statusCode, 200);
+  assert.equal(okUnrestricted.body.ok, true);
+  assert.ok(unrestricted.sentBatches.length > 0);
+
+  // 2. 非空清单：不在清单内 -> 403，零步执行，即使高风险也不挂起
+  const blocked = makeEnv({
+    windowProc: 'powershell.exe',
+    appAllowlist: ['notepad.exe', 'Code'],
+    initialControls: [
+      { role: 'button', name: '删除', rect: { x: 10, y: 10, width: 60, height: 24 }, enabled: true, focused: false },
+    ],
+  });
+  blocked.observer.observe();
+  const deniedRes = await blocked.actRunner.execute({
+    goal: '删除操作',
+    actions: [{ type: 'click', target: { control: 'c1' } }],
+  });
+  assert.equal(deniedRes.statusCode, 403);
+  assert.deepEqual(deniedRes.body, { ok: false, error: '目标应用不在 allowlist' });
+  assert.equal(blocked.sentBatches.length, 0);
+  assert.equal(blocked.safety.pendingCount(), 0);
+  assert.ok(blocked.logs.some((e) => e.tool === 'act' && e.result === 'allowlist_denied'));
+
+  // 3. 非空清单：在清单内（忽略大小写与 .exe 差异）-> 正常放行
+  const allowed = makeEnv({
+    windowProc: 'CODE.EXE',
+    appAllowlist: ['notepad.exe', 'code'],
+  });
+  const okAllowed = await allowed.actRunner.execute({
+    actions: [{ type: 'click', target: { x: 15, y: 25 } }],
+  });
+  assert.equal(okAllowed.statusCode, 200);
+  assert.equal(okAllowed.body.ok, true);
+  assert.ok(allowed.sentBatches.length > 0);
+});
+
+test('禁向提权窗口注入：前台完整性级别高于 daemon 拒绝 403，同级/更低放行，检测失败放行并记日志', async () => {
+  // 1. 目标窗口 HIGH > daemon MEDIUM -> 整批拒绝 403，零步执行
+  const elevatedEnv = makeEnv({
+    windowProc: 'regedit.exe',
+    daemonIntegrityLevel: INTEGRITY_LEVEL.MEDIUM,
+    targetIntegrityLevel: INTEGRITY_LEVEL.HIGH,
+  });
+  const denied = await elevatedEnv.actRunner.execute({
+    goal: '操作提权窗口',
+    actions: [{ type: 'click', target: { x: 10, y: 10 } }],
+  });
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.body.ok, false);
+  assert.equal(denied.body.elevatedTarget, true);
+  assert.match(denied.body.error, /提权窗口/);
+  assert.equal(elevatedEnv.sentBatches.length, 0);
+  assert.ok(elevatedEnv.logs.some((e) => e.tool === 'act' && e.result === 'elevated_target_denied'));
+
+  // 2. 目标窗口同级（MEDIUM == MEDIUM）-> 放行
+  const sameLevelEnv = makeEnv({
+    windowProc: 'notepad.exe',
+    daemonIntegrityLevel: INTEGRITY_LEVEL.MEDIUM,
+    targetIntegrityLevel: INTEGRITY_LEVEL.MEDIUM,
+  });
+  const sameOk = await sameLevelEnv.actRunner.execute({
+    actions: [{ type: 'click', target: { x: 10, y: 10 } }],
+  });
+  assert.equal(sameOk.statusCode, 200);
+  assert.equal(sameOk.body.ok, true);
+  assert.ok(sameLevelEnv.sentBatches.length > 0);
+
+  // 3. 检测返回 null -> 放行并记日志（避免误拦）
+  const nullLevelEnv = makeEnv({
+    windowProc: 'sandbox.exe',
+    daemonIntegrityLevel: INTEGRITY_LEVEL.MEDIUM,
+    targetIntegrityLevel: null,
+  });
+  const nullOk = await nullLevelEnv.actRunner.execute({
+    actions: [{ type: 'click', target: { x: 10, y: 10 } }],
+  });
+  assert.equal(nullOk.statusCode, 200);
+  assert.equal(nullOk.body.ok, true);
+  assert.ok(nullLevelEnv.sentBatches.length > 0);
+  assert.ok(nullLevelEnv.logs.some((e) => e.tool === 'act' && e.result === 'integrity_check_failed'));
+
+  // 4. 检测抛异常 -> 放行并记日志
+  const throwEnv = makeEnv({
+    windowProc: 'protected.exe',
+    daemonIntegrityLevel: INTEGRITY_LEVEL.MEDIUM,
+    integrityError: 'target',
+  });
+  const throwOk = await throwEnv.actRunner.execute({
+    actions: [{ type: 'click', target: { x: 10, y: 10 } }],
+  });
+  assert.equal(throwOk.statusCode, 200);
+  assert.equal(throwOk.body.ok, true);
+  assert.ok(throwEnv.sentBatches.length > 0);
+  assert.ok(throwEnv.logs.some((e) => e.tool === 'act' && e.result === 'integrity_check_failed'));
 });
