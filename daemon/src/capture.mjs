@@ -1,0 +1,216 @@
+import { deflateSync } from 'node:zlib';
+import { createNative } from './native.mjs';
+
+const MAX_CAPTURE_DIM = 8192;
+export const MAX_LONG_EDGE = 1280;
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+// 标准 IEEE 802.3 CRC-32 查找表（PNG 块校验）
+const CRC32_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  CRC32_TABLE[n] = c >>> 0;
+}
+
+function crc32(buf, start = 0, end = buf.length) {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const len = data.length;
+  const chunk = Buffer.allocUnsafe(12 + len);
+  chunk.writeUInt32BE(len, 0);
+  chunk.write(type, 4, 4, 'ascii');
+  if (len > 0) {
+    data.copy(chunk, 8);
+  }
+  const crc = crc32(chunk, 4, 8 + len);
+  chunk.writeUInt32BE(crc, 8 + len);
+  return chunk;
+}
+
+/**
+ * 将 top-down 32bpp BGRA 像素缓冲区按最长边上限等比降采样（盒式平均）。
+ * 未超出上限时直接原样返回，避免无谓拷贝。
+ */
+export function downsampleBgra(width, height, bgra, maxLongEdge = MAX_LONG_EDGE) {
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`非法图像尺寸: ${w}x${h}`);
+  }
+  if (!Buffer.isBuffer(bgra) || bgra.length < w * h * 4) {
+    throw new Error('BGRA 缓冲区长度不足');
+  }
+  const limit = Math.max(1, Math.floor(maxLongEdge));
+  const longEdge = Math.max(w, h);
+  if (longEdge <= limit) {
+    return { width: w, height: h, bgra };
+  }
+
+  let dstW;
+  let dstH;
+  if (w >= h) {
+    dstW = limit;
+    dstH = Math.max(1, Math.round((h * limit) / w));
+  } else {
+    dstH = limit;
+    dstW = Math.max(1, Math.round((w * limit) / h));
+  }
+
+  const out = Buffer.allocUnsafe(dstW * dstH * 4);
+  const xStarts = new Int32Array(dstW);
+  const xEnds = new Int32Array(dstW);
+  for (let dx = 0; dx < dstW; dx++) {
+    const x0 = Math.floor((dx * w) / dstW);
+    let x1 = Math.floor(((dx + 1) * w) / dstW);
+    if (x1 <= x0) x1 = Math.min(w, x0 + 1);
+    xStarts[dx] = x0;
+    xEnds[dx] = x1;
+  }
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const y0 = Math.floor((dy * h) / dstH);
+    let y1 = Math.floor(((dy + 1) * h) / dstH);
+    if (y1 <= y0) y1 = Math.min(h, y0 + 1);
+    const rowCount = y1 - y0;
+    const dstRowOffset = dy * dstW * 4;
+
+    for (let dx = 0; dx < dstW; dx++) {
+      const x0 = xStarts[dx];
+      const x1 = xEnds[dx];
+      const count = rowCount * (x1 - x0);
+      let sumB = 0;
+      let sumG = 0;
+      let sumR = 0;
+
+      for (let sy = y0; sy < y1; sy++) {
+        let s = (sy * w + x0) * 4;
+        for (let sx = x0; sx < x1; sx++) {
+          sumB += bgra[s];
+          sumG += bgra[s + 1];
+          sumR += bgra[s + 2];
+          s += 4;
+        }
+      }
+
+      const d = dstRowOffset + dx * 4;
+      out[d] = Math.round(sumB / count);
+      out[d + 1] = Math.round(sumG / count);
+      out[d + 2] = Math.round(sumR / count);
+      out[d + 3] = 255;
+    }
+  }
+
+  return { width: dstW, height: dstH, bgra: out };
+}
+
+/**
+ * 将 top-down 32bpp BGRA 像素缓冲区编码为标准 24bpp RGB PNG Buffer（纯内存，不落盘）。
+ */
+export function encodePngFromBgra(width, height, bgra) {
+  const w = Math.floor(width);
+  const h = Math.floor(height);
+  if (w <= 0 || h <= 0) {
+    throw new Error(`非法图像尺寸: ${w}x${h}`);
+  }
+  if (!Buffer.isBuffer(bgra) || bgra.length < w * h * 4) {
+    throw new Error('BGRA 缓冲区长度不足');
+  }
+
+  // IHDR: 13 字节（8-bit Truecolor RGB）
+  const ihdr = Buffer.allocUnsafe(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type: RGB
+  ihdr[10] = 0; // compression: deflate
+  ihdr[11] = 0; // filter: adaptive
+  ihdr[12] = 0; // interlace: none
+
+  // 逐行构造带 Sub 滤波（filter=1）的 RGB 扫描线，显著提升桌面 UI 压缩率与速度
+  const stride = 1 + w * 3;
+  const raw = Buffer.allocUnsafe(stride * h);
+  for (let row = 0; row < h; row++) {
+    const srcRowOffset = row * w * 4;
+    const dstRowOffset = row * stride;
+    raw[dstRowOffset] = 1; // Filter type 1: Sub
+    let prevR = 0;
+    let prevG = 0;
+    let prevB = 0;
+    let d = dstRowOffset + 1;
+    for (let col = 0; col < w; col++) {
+      const s = srcRowOffset + col * 4;
+      const b = bgra[s];
+      const g = bgra[s + 1];
+      const r = bgra[s + 2];
+      raw[d] = (r - prevR) & 0xff;
+      raw[d + 1] = (g - prevG) & 0xff;
+      raw[d + 2] = (b - prevB) & 0xff;
+      prevR = r;
+      prevG = g;
+      prevB = b;
+      d += 3;
+    }
+  }
+
+  const compressed = deflateSync(raw, { level: 6 });
+
+  const ihdrChunk = makePngChunk('IHDR', ihdr);
+  const idatChunk = makePngChunk('IDAT', compressed);
+  const iendChunk = makePngChunk('IEND', Buffer.alloc(0));
+
+  return Buffer.concat([PNG_SIGNATURE, ihdrChunk, idatChunk, iendChunk]);
+}
+
+/**
+ * 创建截图器。截图全程驻留内存，降采样（最长边上限 1280）后编码为 PNG base64，严禁落盘。
+ */
+export function createCapturer({ native = null, maxLongEdge = MAX_LONG_EDGE } = {}) {
+  let resolvedNative = native;
+  const getNative = () => {
+    if (!resolvedNative) {
+      resolvedNative = createNative();
+    }
+    return resolvedNative;
+  };
+
+  return {
+    captureRegion(region) {
+      if (!region || typeof region !== 'object') {
+        throw new Error('缺少有效的截图区域 region');
+      }
+      const x = Math.round(region.x);
+      const y = Math.round(region.y);
+      const width = Math.round(region.width);
+      const height = Math.round(region.height);
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width <= 0 ||
+        height <= 0 ||
+        width > MAX_CAPTURE_DIM ||
+        height > MAX_CAPTURE_DIM
+      ) {
+        throw new Error(`非法截图区域: ${JSON.stringify(region)}`);
+      }
+      const raw = getNative().captureBitmapBGRA({ x, y, width, height });
+      const scaled = downsampleBgra(raw.width, raw.height, raw.bgra, maxLongEdge);
+      const pngBuf = encodePngFromBgra(scaled.width, scaled.height, scaled.bgra);
+      return {
+        format: 'png',
+        data: pngBuf.toString('base64'),
+      };
+    },
+  };
+}

@@ -1,0 +1,77 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfig, loadOrCreateToken } from './config.mjs';
+import { createNative } from './native.mjs';
+import { createUiaProvider } from './uia.mjs';
+import { createCapturer } from './capture.mjs';
+import { SafetyManager } from './safety.mjs';
+import { createObserver } from './observe.mjs';
+import { createInjector } from './inject.mjs';
+import { createActRunner } from './act.mjs';
+import { createWindowManager } from './window.mjs';
+import { createDaemonServer, listenDaemonServer } from './server.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DAEMON_DIR = path.resolve(__dirname, '..');
+
+async function main() {
+  // 1. 读取并严格校验配置（bind 只许 100.64.0.0/10 或 127.0.0.1）
+  const config = loadConfig({ daemonDir: DAEMON_DIR });
+  const { token, created, tokenFile } = loadOrCreateToken(config.tokenFile);
+
+  // 2. 初始化原生层并设置 DPI 感知（全程物理像素坐标）
+  const native = createNative();
+  const dpi = native.setDpiAware();
+
+  // 3. 组装各层模块
+  const safety = new SafetyManager({
+    native,
+    logFile: config.logFile,
+  });
+  const uia = createUiaProvider();
+  const capture = createCapturer({ native });
+  const observer = createObserver({ native, uia, capture, safety });
+  const injector = createInjector({ native, safety });
+  const actRunner = createActRunner({ observer, injector, safety, native });
+  const windowManager = createWindowManager({ native, safety });
+
+  // 4. 启动 HTTP 服务与 Esc 急停轮询
+  const server = createDaemonServer({
+    token,
+    version: config.version,
+    safety,
+    observer,
+    actRunner,
+    windowManager,
+  });
+
+  const addr = await listenDaemonServer(server, {
+    bind: config.bind,
+    port: config.port,
+  });
+  safety.startEscPolling(50);
+
+  // 控制台仅打印一次配对信息；token 绝不写入日志文件
+  console.log(`[desktop-hand] daemon v${config.version} 已启动 (DPI: ${dpi.mode})`);
+  console.log(`[desktop-hand] 监听地址: http://${addr.address}:${addr.port}`);
+  console.log(`[desktop-hand] Token 文件: ${tokenFile} (${created ? '首次生成' : '已加载'})`);
+  console.log(`[desktop-hand] 配对 Token: ${token}`);
+  console.log(`[desktop-hand] 动作日志: ${config.logFile}`);
+
+  const shutdown = (signal) => {
+    console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
+    safety.stopEscPolling();
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+main().catch((err) => {
+  console.error(`[desktop-hand] 启动失败: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});

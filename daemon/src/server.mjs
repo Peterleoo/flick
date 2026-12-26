@@ -1,0 +1,204 @@
+import http from 'node:http';
+import { assertAllowedBindAddress, DAEMON_VERSION } from './config.mjs';
+import { verifyBearerToken } from './safety.mjs';
+
+const MAX_BODY_BYTES = 1024 * 1024; // 1MB
+
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+/**
+ * 读取并解析 JSON 请求体（带大小限制）。
+ */
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new HttpError(413, '请求体过大');
+    }
+    chunks.push(chunk);
+  }
+  if (total === 0) return {};
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, '非法 JSON 请求体');
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8');
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
+
+/**
+ * 创建 daemon HTTP 服务（纯路由 + Bearer 鉴权，所有执行层通过参数注入）。
+ */
+export function createDaemonServer({
+  token,
+  version = DAEMON_VERSION,
+  safety,
+  observer,
+  actRunner,
+  windowManager,
+  startTimeMs = Date.now(),
+} = {}) {
+  if (typeof token !== 'string' || !token) {
+    throw new Error('启动 HTTP 服务必须提供有效的 Bearer token');
+  }
+
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const pathname = url.pathname;
+      const method = (req.method ?? 'GET').toUpperCase();
+
+      // 全量强制 Bearer 鉴权；无 token 或错 token 一律 401，且绝不记录 token
+      if (!verifyBearerToken(req.headers.authorization, token)) {
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/status') {
+        const busy = Boolean(safety?.isUserBusy?.().busy);
+        sendJson(res, 200, {
+          ok: true,
+          version,
+          busy,
+          stopped: Boolean(safety?.isStopped?.()),
+          pendingApprovals: safety?.pendingCount?.() ?? 0,
+          uptimeSec: Math.max(0, Math.floor((Date.now() - startTimeMs) / 1000)),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/observe') {
+        const body = await readJsonBody(req);
+        const obs = observer.observe(body);
+        sendJson(res, 200, obs);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/act') {
+        const body = await readJsonBody(req);
+        const result = await actRunner.execute(body, { approved: false });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/approve') {
+        const body = await readJsonBody(req);
+        if (typeof body.batchId !== 'string' || !body.batchId) {
+          throw new HttpError(400, '缺少有效 batchId');
+        }
+        if (typeof body.approve !== 'boolean') {
+          throw new HttpError(400, 'approve 必须为布尔值');
+        }
+        const pending = safety.consumePendingApproval(body.batchId);
+        if (!pending) {
+          sendJson(res, 404, { ok: false, error: 'batch_not_found' });
+          return;
+        }
+        if (!body.approve) {
+          safety.logAction({
+            tool: 'approve',
+            batchId: body.batchId,
+            goal: pending.goal,
+            result: 'rejected',
+          });
+          sendJson(res, 200, { ok: true, batchId: body.batchId, approved: false });
+          return;
+        }
+        if (safety.checkEmergencyStop()) {
+          sendJson(res, 409, {
+            ok: false,
+            stopped: true,
+            error: 'daemon 处于急停状态，无法执行已批准批次',
+          });
+          return;
+        }
+        if (pending.kind === 'act') {
+          const result = await actRunner.execute(pending.payload, { approved: true });
+          sendJson(res, result.statusCode, result.body);
+          return;
+        }
+        if (pending.kind === 'window') {
+          const result = await windowManager.handle(pending.payload, { approved: true });
+          sendJson(res, result.statusCode, result.body);
+          return;
+        }
+        throw new HttpError(500, `未知待审批类型: ${pending.kind}`);
+      }
+
+      if (method === 'POST' && pathname === '/v1/window') {
+        const body = await readJsonBody(req);
+        const result = await windowManager.handle(body, { approved: false });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/stop') {
+        const body = await readJsonBody(req);
+        const clear = body.clear === undefined ? true : Boolean(body.clear);
+        const out = safety.stop({ clear, reason: 'api_stop' });
+        sendJson(res, 200, {
+          ok: true,
+          stopped: out.stopped,
+          clearedPending: out.clearedPending,
+          pendingApprovals: safety.pendingCount(),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/resume') {
+        const out = safety.resume();
+        sendJson(res, 200, { ok: true, stopped: out.stopped });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'not_found' });
+    } catch (err) {
+      const status =
+        typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}
+
+/**
+ * 绑定并监听 HTTP 服务：强制校验 bind 地址，拒绝 0.0.0.0 与公网地址。
+ */
+export function listenDaemonServer(server, { bind, port }) {
+  assertAllowedBindAddress(bind);
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve(server.address());
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, bind);
+  });
+}

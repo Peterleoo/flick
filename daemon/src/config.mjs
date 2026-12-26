@@ -1,0 +1,175 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+export const DEFAULT_PORT = 17890;
+export const DAEMON_VERSION = '0.1.0';
+
+/**
+ * 解析严格 IPv4 字符串，返回 4 段整数数组；非法返回 null。
+ */
+export function parseIpv4(host) {
+  if (typeof host !== 'string') return null;
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const nums = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+/**
+ * 判断地址是否属于 Tailscale CGNAT 段（100.64.0.0/10）。
+ */
+export function isTailscaleIpv4(host) {
+  const octets = parseIpv4(host);
+  if (!octets) return false;
+  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+}
+
+/**
+ * 安全红线：仅允许绑定 100.64.0.0/10（Tailscale）或 127.0.0.1（本机调试）。
+ * 拒绝 0.0.0.0、公网地址、其他私网地址及非 IPv4。
+ */
+export function isAllowedBindAddress(host) {
+  if (host === '127.0.0.1') return true;
+  return isTailscaleIpv4(host);
+}
+
+/**
+ * 断言 bind 地址合法，不合法直接抛错。
+ */
+export function assertAllowedBindAddress(host) {
+  if (!isAllowedBindAddress(host)) {
+    throw new Error(
+      `拒绝绑定非法地址 "${String(host)}"：仅允许 Tailscale 100.64.0.0/10 段或 127.0.0.1`
+    );
+  }
+  return host;
+}
+
+/**
+ * 自动从网卡列表中探测本机 100.64.0.0/10 的 Tailscale IPv4 地址。
+ */
+export function detectTailscaleAddress(interfaces = os.networkInterfaces()) {
+  if (!interfaces || typeof interfaces !== 'object') return null;
+  for (const addrs of Object.values(interfaces)) {
+    if (!Array.isArray(addrs)) continue;
+    for (const info of addrs) {
+      if (!info || info.internal) continue;
+      if (info.family === 'IPv4' || info.family === 4) {
+        if (isTailscaleIpv4(info.address)) {
+          return info.address;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析命令行参数（--bind / --port / --token-file / --log-file）。
+ */
+function parseArgs(argv = []) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--bind' && i + 1 < argv.length) {
+      out.bind = argv[++i];
+    } else if (arg === '--port' && i + 1 < argv.length) {
+      out.port = argv[++i];
+    } else if (arg === '--token-file' && i + 1 < argv.length) {
+      out.tokenFile = argv[++i];
+    } else if (arg === '--log-file' && i + 1 < argv.length) {
+      out.logFile = argv[++i];
+    }
+  }
+  return out;
+}
+
+/**
+ * 在 Windows 上尽力而为收紧 token 文件 ACL，仅当前用户可读写。
+ */
+function tightenTokenAcl(tokenFile) {
+  if (process.platform !== 'win32') return;
+  try {
+    const user = process.env.USERNAME || os.userInfo().username;
+    if (!user) return;
+    execFileSync(
+      'icacls',
+      [tokenFile, '/inheritance:r', '/grant:r', `${user}:(R,W)`],
+      { stdio: 'ignore' }
+    );
+  } catch {
+    // 尽力而为，不阻塞启动
+  }
+}
+
+/**
+ * 读取或首次生成 Bearer token，写入 tokenFile。token 不进日志。
+ */
+export function loadOrCreateToken(tokenFile) {
+  const resolved = path.resolve(tokenFile);
+  if (fs.existsSync(resolved)) {
+    const existing = fs.readFileSync(resolved, 'utf8').trim();
+    if (existing.length >= 16) {
+      return { token: existing, created: false, tokenFile: resolved };
+    }
+  }
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const token = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(resolved, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  tightenTokenAcl(resolved);
+  return { token, created: true, tokenFile: resolved };
+}
+
+/**
+ * 加载并校验 daemon 运行配置。
+ */
+export function loadConfig({
+  env = process.env,
+  argv = process.argv.slice(2),
+  daemonDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+  networkInterfaces,
+} = {}) {
+  const cli = parseArgs(argv);
+  const rawBind = cli.bind ?? env.DESKTOP_HAND_BIND;
+  let bind = rawBind;
+  if (!bind) {
+    bind = detectTailscaleAddress(networkInterfaces);
+    if (!bind) {
+      throw new Error(
+        '未检测到 Tailscale (100.64.0.0/10) 本机地址，请先启动 Tailscale 或通过 DESKTOP_HAND_BIND/--bind 指定允许的地址'
+      );
+    }
+  }
+  assertAllowedBindAddress(bind);
+
+  const rawPort = cli.port ?? env.DESKTOP_HAND_PORT ?? DEFAULT_PORT;
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`非法端口配置: ${String(rawPort)}`);
+  }
+
+  const tokenFile = path.resolve(
+    cli.tokenFile ?? env.DESKTOP_HAND_TOKEN_FILE ?? path.join(daemonDir, 'token.txt')
+  );
+  const logFile = path.resolve(
+    cli.logFile ?? env.DESKTOP_HAND_LOG_FILE ?? path.join(daemonDir, 'actions.jsonl')
+  );
+
+  return {
+    version: DAEMON_VERSION,
+    bind,
+    port,
+    tokenFile,
+    logFile,
+  };
+}

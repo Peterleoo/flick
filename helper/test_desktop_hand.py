@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""helper/desktop_hand.py 单元测试（本地 mock HTTP 服务，绕过 socat）。"""
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+# 确保以任意 cwd 跑 python3 -m unittest helper/test_desktop_hand.py 都能导入同目录模块
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import desktop_hand as dh  # noqa: E402
+
+
+EXPECTED_TOKEN = "test-secret-token-0123456789abcdef"
+
+
+class _MockDaemonServer:
+    """线程化本地 mock daemon HTTP 服务，记录收到的每个请求。"""
+
+    def __init__(self, expected_token=EXPECTED_TOKEN):
+        self.expected_token = expected_token
+        self.requests = []
+        self.server = None
+        self.thread = None
+        self.base_url = None
+
+    def start(self):
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                # 测试期间保持静默
+                return
+
+            def _send_json(self, status_code, payload):
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+
+                auth_header = self.headers.get("Authorization")
+                parent.requests.append(
+                    {
+                        "method": method,
+                        "path": self.path,
+                        "authorization": auth_header,
+                        "content_type": self.headers.get("Content-Type"),
+                        "body": parsed_body,
+                    }
+                )
+
+                if auth_header != f"Bearer {parent.expected_token}":
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
+                    return
+
+                if method == "GET" and self.path == "/v1/status":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "version": "0.1.0",
+                            "busy": False,
+                            "stopped": False,
+                            "pendingApprovals": 0,
+                            "uptimeSec": 42,
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/observe":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "observationId": "obs_1",
+                            "window": {
+                                "hwnd": 1001,
+                                "pid": 2002,
+                                "title": "微信 - 测试窗口",
+                                "process": "WeChat.exe",
+                                "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                            },
+                            "controls": [],
+                            "truncated": False,
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/act":
+                    actions = (parsed_body or {}).get("actions") or []
+                    if any(a.get("risk") == "high" for a in actions):
+                        self._send_json(
+                            202,
+                            {
+                                "ok": False,
+                                "pendingApproval": {
+                                    "batchId": "batch_99",
+                                    "goal": (parsed_body or {}).get("goal", ""),
+                                    "steps": ["click 确认支付"],
+                                    "highRiskSteps": [0],
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "results": [{"index": 0, "ok": True}]})
+                    return
+
+                if method == "POST" and self.path == "/v1/approve":
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "batchId": parsed_body.get("batchId"),
+                            "approved": parsed_body.get("approve"),
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/window":
+                    op = (parsed_body or {}).get("op")
+                    if op == "list":
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "windows": [
+                                    {
+                                        "hwnd": 1001,
+                                        "pid": 2002,
+                                        "title": "记事本",
+                                        "process": "notepad.exe",
+                                        "rect": {"x": 10, "y": 10, "width": 600, "height": 400},
+                                        "foreground": True,
+                                    }
+                                ],
+                            },
+                        )
+                        return
+                    if op == "close":
+                        self._send_json(
+                            202,
+                            {
+                                "ok": False,
+                                "pendingApproval": {
+                                    "batchId": "batch_close_1",
+                                    "goal": "close window 1001:2002",
+                                    "steps": ["window:close 1001:2002"],
+                                    "highRiskSteps": [0],
+                                },
+                            },
+                        )
+                        return
+                    self._send_json(200, {"ok": True, "op": op})
+                    return
+
+                if method == "POST" and self.path == "/v1/stop":
+                    self._send_json(200, {"ok": True, "stopped": True, "clearedPending": 1})
+                    return
+
+                if method == "POST" and self.path == "/v1/resume":
+                    self._send_json(200, {"ok": True, "stopped": False})
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not_found"})
+
+            def do_GET(self):
+                self._handle("GET")
+
+            def do_POST(self):
+                self._handle("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread:
+            self.thread.join(timeout=3)
+
+
+class DesktopHandClientTests(unittest.TestCase):
+    def setUp(self):
+        self.mock_srv = _MockDaemonServer(EXPECTED_TOKEN)
+        self.mock_srv.start()
+
+    def tearDown(self):
+        self.mock_srv.stop()
+
+    def test_request_shapes_and_auth_header(self):
+        """验证各接口的路径、HTTP 方法、请求体字段及 Authorization 头，并确认绕过 socat。"""
+        with mock.patch.object(dh, "ensure_forward") as mock_fwd:
+            client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+
+            st = client.status()
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["version"], "0.1.0")
+
+            obs = client.observe(
+                window="1001:2002",
+                region={"x": 1, "y": 2, "width": 300, "height": 200},
+                screenshot=True,
+                max_nodes=80,
+            )
+            self.assertTrue(obs["ok"])
+
+            act_res = client.act(
+                actions=[{"type": "wait", "ms": 50}],
+                goal="等待页面稳定",
+                dry_run=True,
+            )
+            self.assertTrue(act_res["ok"])
+
+            app_res = client.approve("batch_99", ok=False)
+            self.assertEqual(app_res["batchId"], "batch_99")
+            self.assertFalse(app_res["approved"])
+
+            win_res = client.window("launch", path="notepad.exe", args=["a.txt"])
+            self.assertTrue(win_res["ok"])
+
+            stop_res = client.stop()
+            self.assertTrue(stop_res["stopped"])
+
+            resume_res = client.resume()
+            self.assertFalse(resume_res["stopped"])
+
+            mock_fwd.assert_not_called()
+
+        reqs = self.mock_srv.requests
+        self.assertEqual(len(reqs), 7)
+
+        for req in reqs:
+            self.assertEqual(req["authorization"], f"Bearer {EXPECTED_TOKEN}")
+
+        self.assertEqual((reqs[0]["method"], reqs[0]["path"], reqs[0]["body"]), ("GET", "/v1/status", None))
+        self.assertEqual((reqs[1]["method"], reqs[1]["path"]), ("POST", "/v1/observe"))
+        self.assertEqual(
+            reqs[1]["body"],
+            {
+                "window": "1001:2002",
+                "region": {"x": 1, "y": 2, "width": 300, "height": 200},
+                "screenshot": True,
+                "maxNodes": 80,
+            },
+        )
+        self.assertEqual((reqs[2]["method"], reqs[2]["path"]), ("POST", "/v1/act"))
+        self.assertEqual(
+            reqs[2]["body"],
+            {"actions": [{"type": "wait", "ms": 50}], "goal": "等待页面稳定", "dryRun": True},
+        )
+        self.assertEqual((reqs[3]["method"], reqs[3]["path"]), ("POST", "/v1/approve"))
+        self.assertEqual(reqs[3]["body"], {"batchId": "batch_99", "approve": False})
+        self.assertEqual((reqs[4]["method"], reqs[4]["path"]), ("POST", "/v1/window"))
+        self.assertEqual(
+            reqs[4]["body"],
+            {"op": "launch", "path": "notepad.exe", "args": ["a.txt"]},
+        )
+        self.assertEqual((reqs[5]["method"], reqs[5]["path"]), ("POST", "/v1/stop"))
+        self.assertEqual((reqs[6]["method"], reqs[6]["path"]), ("POST", "/v1/resume"))
+
+    def test_act_202_pending_approval_passthrough(self):
+        """验证 act 收到 202 挂起响应时原样返回含 pendingApproval 的 dict，不抛异常。"""
+        res = dh.act(
+            actions=[{"type": "click", "target": {"x": 100, "y": 200}, "risk": "high"}],
+            goal="提交订单",
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertIsInstance(res, dict)
+        self.assertFalse(res["ok"])
+        self.assertIn("pendingApproval", res)
+        self.assertEqual(res["pendingApproval"]["batchId"], "batch_99")
+        self.assertEqual(res["pendingApproval"]["goal"], "提交订单")
+        self.assertEqual(res["pendingApproval"]["highRiskSteps"], [0])
+
+        # window close 202 挂起同样透传
+        win_res = dh.window(
+            "close",
+            target="1001:2002",
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertIn("pendingApproval", win_res)
+        self.assertEqual(win_res["pendingApproval"]["batchId"], "batch_close_1")
+
+    def test_401_raises_desktop_hand_error_without_leaking_token(self):
+        """验证 401 抛 DesktopHandError，携带状态码与 daemon 错误信息，且不泄露 token。"""
+        bad_token = "wrong-secret-token-xyz"
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=bad_token)
+        with self.assertRaises(dh.DesktopHandError) as ctx:
+            client.status()
+
+        err = ctx.exception
+        self.assertEqual(err.status_code, 401)
+        self.assertIn("401", str(err))
+        self.assertIn("unauthorized", str(err))
+        self.assertNotIn(bad_token, str(err))
+
+    def test_token_loaded_from_file(self):
+        """验证未设 FLICK_TOKEN 时从 ~/.config/flick/token 文件读取 token。"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            token_path = os.path.join(tmpdir, "token")
+            with open(token_path, "w", encoding="utf-8") as f:
+                f.write(f"  {EXPECTED_TOKEN}\n")
+
+            env_without_token = {k: v for k, v in os.environ.items() if k != "FLICK_TOKEN"}
+            with mock.patch.dict(os.environ, env_without_token, clear=True), mock.patch.object(
+                dh, "DEFAULT_TOKEN_FILE", token_path
+            ):
+                res = dh.status(base_url=self.mock_srv.base_url)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["authorization"], f"Bearer {EXPECTED_TOKEN}")
+
+    def test_connection_failure_raises_desktop_hand_error(self):
+        """验证连不上 daemon 时抛 DesktopHandError。"""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            unused_port = s.getsockname()[1]
+
+        client = dh.DesktopHandClient(
+            base_url=f"http://127.0.0.1:{unused_port}",
+            token=EXPECTED_TOKEN,
+            timeout=2,
+        )
+        with self.assertRaises(dh.DesktopHandError) as ctx:
+            client.status()
+        self.assertIsNone(ctx.exception.status_code)
+
+    def test_tunnel_proxy_derivation_and_error(self):
+        """验证 HTTPS_PROXY 推导 :3130 隧道代理地址以及缺失时明确报错。"""
+        with mock.patch.dict(
+            os.environ, {"HTTPS_PROXY": "http://user:pass@10.0.0.1:8080"}, clear=True
+        ):
+            self.assertEqual(dh._tunnel_proxy(), "http://user:pass@10.0.0.1:3130")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(dh.DesktopHandError) as ctx:
+                dh._tunnel_proxy()
+            self.assertIn("HTTPS_PROXY", str(ctx.exception))
+
+    def test_cli_outputs_utf8_json(self):
+        """验证 CLI status / observe / window-list 输出 ensure_ascii=False 的合法 JSON。"""
+        with mock.patch.dict(os.environ, {"FLICK_TOKEN": EXPECTED_TOKEN}):
+            for subcmd, expected_chinese in (
+                ("status", None),
+                ("observe", "微信 - 测试窗口"),
+                ("window-list", "记事本"),
+            ):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", buf):
+                    rc = dh.main(["--base-url", self.mock_srv.base_url, subcmd])
+                self.assertEqual(rc, 0)
+                out = buf.getvalue()
+                parsed = json.loads(out)
+                self.assertTrue(parsed["ok"])
+                if expected_chinese:
+                    self.assertIn(expected_chinese, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

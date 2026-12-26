@@ -1,0 +1,42 @@
+# Flick
+
+Flick 是一只给 AI agent 用的 Windows 桌面手：观察（UIA 控件树 + 截图）、动作批量执行（点击/打字/按键/滚动/拖拽）、窗口管理，带安全闸。目标是快、稳、可审计，替代「每步一个来回、坐标靠看图猜」的桌面控制方式。
+
+## 原理
+
+```
+agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + koffi FFI)
+                                              ├─ UIA 控件树观察（密码控件脱敏）
+                                              ├─ SendInput 注入（焦点守卫/忙碌让行）
+                                              ├─ 截图（降采样 + PNG，不落盘）
+                                              └─ 安全闸（高风险挂起审批/Esc 急停/动作日志）
+```
+
+- **daemon/**：Node.js 服务，唯一运行时依赖 koffi（FFI 调 Win32/UIA COM）。只监听 Tailscale 地址（100.64.0.0/10）或 127.0.0.1，拒绝绑定 0.0.0.0 与公网地址；Bearer token 鉴权（首次启动生成，存 daemon 目录，控制台打印一次）。
+- **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
+- **deploy/**：Windows 侧一键启动脚本与部署说明。
+
+API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/stop`、`/v1/resume`。
+
+## 安装
+
+Windows 侧：装 Node.js 22+ 与 Tailscale，解压后双击 `deploy/start.bat`（首次自动 `npm install --omit=dev` 装 koffi），把控制台显示的 token 发给 agent 侧配对。详见 `deploy/README-部署.md`。
+
+agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|window-list`。
+
+测试：`cd daemon && node --test test/*.test.mjs`；`python3 -m pytest helper/`（或直接跑 helper/test_desktop_hand.py）。
+
+## 安全闸
+
+- **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
+- **Esc 急停**：后台轮询物理 Esc（查 GetAsyncKeyState 高低位，短按也抓），按下立即中止当前批、取消挂起审批；`/v1/stop` 远程停、`/v1/resume` 恢复。
+- **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
+- **焦点守卫**：type/key 前核对前台窗口与子焦点，焦点被切走就阻止输入；click/key/wait 后刷新快照，合法焦点变化不误拦。
+- **脱敏与日志**：密码控件不读 Name/Value；type 日志只记长度；token 不进日志；截图不落盘。
+- **网络边界**：只绑 Tailscale 私网地址，错 token 一律 401，非 tailnet 直连不可达。
+
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：审批尚未绑定画面/焦点与过期、observe 敏感窗口遮蔽、应用 allowlist、token 轮换、日志哈希链待补；高风险动作在审批绑定与权限收窄完成前不托付。
+
+## 来源与许可
+
+注入守卫、UIA 观察、安全设计等模式借鉴自 [Valen-Team/open-skydive](https://github.com/Valen-Team/open-skydive)（Apache License 2.0），相关文件头已注明 "Adapted patterns from Valen-Team/open-skydive (Apache License 2.0)"。daemon、截图、批量执行器、安全闸与 helper 为本项目自写。审计结论见 `审计报告-第0期.md`，规格见 `MVP规格-v1.md`。

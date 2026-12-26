@@ -1,0 +1,16 @@
+{
+  "name": "flick-daemon",
+  "version": "0.1.0",
+  "description": "Flick agent desktop hand Windows daemon",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "koffi": "3.5.0"
+  }
+}

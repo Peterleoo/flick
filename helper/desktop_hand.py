@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Flick VM 侧 Python 客户端：经 Tailscale 隧道代理连接家里电脑 Windows daemon。
+
+链路：本机 127.0.0.1:17891 (socat) -> Tailscale 隧道代理 (:3130)
+      -> 家里电脑 100.64.1.2:17890 (Flick daemon)
+Token 仅从环境变量 FLICK_TOKEN 或 ~/.config/flick/token 读取，不硬编码、不打印、不入日志。
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+LOCAL_HOST = "127.0.0.1"
+LOCAL_PORT = 17891
+TARGET_HOST = os.environ.get("FLICK_TARGET_HOST", "100.64.1.2")
+TARGET_PORT = 17890
+TUNNEL_PROXY_PORT = 3130
+TOKEN_ENV_VAR = "FLICK_TOKEN"
+DEFAULT_TOKEN_FILE = "~/.config/flick/token"
+DEFAULT_TIMEOUT = 30
+
+
+class DesktopHandError(Exception):
+    """Flick daemon 调用失败异常，携带 HTTP 状态码与 daemon 错误信息。"""
+
+    def __init__(self, message, status_code=None, payload=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload
+
+
+def _tunnel_proxy():
+    """从环境变量 HTTPS_PROXY 推导 Tailscale 隧道代理地址（端口固定 3130）。"""
+    https_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    if not https_proxy:
+        raise DesktopHandError(
+            "缺少环境变量 HTTPS_PROXY，无法推导 Tailscale 隧道代理地址（:3130）"
+        )
+    cleaned = https_proxy.rstrip("/")
+    scheme_sep = cleaned.find("://")
+    if scheme_sep < 0:
+        raise DesktopHandError(
+            "环境变量 HTTPS_PROXY 格式无效（缺少协议头），无法推导 Tailscale 隧道代理地址"
+        )
+    colon_idx = cleaned.rfind(":")
+    if colon_idx <= scheme_sep + 2:
+        raise DesktopHandError(
+            "环境变量 HTTPS_PROXY 格式无效（缺少端口），无法推导 Tailscale 隧道代理地址"
+        )
+    base = cleaned[:colon_idx]
+    return f"{base}:{TUNNEL_PROXY_PORT}"
+
+
+def _forward_up(host=LOCAL_HOST, port=LOCAL_PORT):
+    """检查本地 socat 转发端口是否已监听。"""
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_forward(
+    timeout=20,
+    local_host=LOCAL_HOST,
+    local_port=LOCAL_PORT,
+    target_host=TARGET_HOST,
+    target_port=TARGET_PORT,
+):
+    """本地转发口未监听时，拉起 socat 经 Tailscale 隧道代理转发到家里 daemon。"""
+    if _forward_up(local_host, local_port):
+        return
+
+    proxy_url = _tunnel_proxy()
+    rest = proxy_url.split("://", 1)[1]
+    if "@" in rest:
+        auth, hostport = rest.rsplit("@", 1)
+    else:
+        auth, hostport = "", rest
+    host = hostport.split(":", 1)[0]
+    if not host:
+        raise DesktopHandError("无法从 HTTPS_PROXY 解析隧道代理主机地址")
+
+    proxy_spec = f"PROXY:{host}:{target_host}:{target_port},proxyport={TUNNEL_PROXY_PORT}"
+    if auth:
+        proxy_spec += f",proxyauth={auth}"
+
+    log_path = f"/tmp/socat-{local_port}.log"
+    cmd = [
+        "socat",
+        f"TCP-LISTEN:{local_port},bind={local_host},reuseaddr,fork",
+        proxy_spec,
+    ]
+    try:
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(
+                cmd,
+                stdout=lf,
+                stderr=lf,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except FileNotFoundError as exc:
+        raise DesktopHandError("未找到 socat 命令，无法建立 Tailscale 隧道转发") from exc
+    except OSError as exc:
+        raise DesktopHandError(f"启动 socat 转发失败: {exc}") from exc
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _forward_up(local_host, local_port):
+            return
+        time.sleep(0.25)
+
+    raise DesktopHandError(
+        f"本地转发端口 {local_host}:{local_port} 未在 {timeout}s 内就绪（见 {log_path}）"
+    )
+
+
+def load_token(token_file=None):
+    """读取 Bearer token：默认优先读 FLICK_TOKEN，其次读 ~/.config/flick/token。"""
+    if token_file is not None:
+        path = os.path.expanduser(str(token_file))
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+        except OSError as exc:
+            raise DesktopHandError(f"无法读取 token 文件 {path}: {exc}") from exc
+        if not token:
+            raise DesktopHandError(f"token 文件 {path} 内容为空")
+        return token
+
+    env_token = (os.environ.get(TOKEN_ENV_VAR) or "").strip()
+    if env_token:
+        return env_token
+
+    default_path = os.path.expanduser(DEFAULT_TOKEN_FILE)
+    if os.path.isfile(default_path):
+        try:
+            with open(default_path, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+        except OSError as exc:
+            raise DesktopHandError(f"无法读取 token 文件 {default_path}: {exc}") from exc
+        if token:
+            return token
+
+    raise DesktopHandError(
+        f"未配置 Flick token：请设置环境变量 {TOKEN_ENV_VAR} 或写入 {DEFAULT_TOKEN_FILE}"
+    )
+
+
+def _extract_error_detail(raw_bytes, fallback):
+    """从 daemon 非 2xx 响应体中提取错误信息。"""
+    if not raw_bytes:
+        return fallback, None
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not text:
+        return fallback, None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text[:300], None
+    if isinstance(parsed, dict):
+        msg = parsed.get("error") or parsed.get("message") or text[:300]
+        return str(msg), parsed
+    return text[:300], parsed
+
+
+class DesktopHandClient:
+    """Flick daemon HTTP 客户端。注入 base_url 时直连（绕过 socat），默认走本地转发口。"""
+
+    def __init__(
+        self,
+        base_url=None,
+        token=None,
+        token_file=None,
+        timeout=DEFAULT_TIMEOUT,
+        local_host=LOCAL_HOST,
+        local_port=LOCAL_PORT,
+        target_host=TARGET_HOST,
+        target_port=TARGET_PORT,
+    ):
+        self.local_host = local_host
+        self.local_port = local_port
+        self.target_host = target_host
+        self.target_port = target_port
+        self.timeout = timeout
+        self._token = token
+        self._token_file = token_file
+
+        if base_url is not None:
+            self.base_url = str(base_url).rstrip("/")
+            self._use_tunnel = False
+        else:
+            self.base_url = f"http://{local_host}:{local_port}"
+            self._use_tunnel = True
+
+        # 禁用环境变量代理，避免访问本地 127.0.0.1 转发口或 mock 服务时误走 HTTP_PROXY
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _get_token(self):
+        if self._token is not None:
+            tok = str(self._token).strip()
+            if not tok:
+                raise DesktopHandError("传入的 token 不能为空")
+            return tok
+        return load_token(self._token_file)
+
+    def _request(self, method, path, payload=None):
+        if self._use_tunnel:
+            ensure_forward(
+                local_host=self.local_host,
+                local_port=self.local_port,
+                target_host=self.target_host,
+                target_port=self.target_port,
+            )
+
+        token = self._get_token()
+        url = f"{self.base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        data = None
+        if method != "GET":
+            body = {} if payload is None else payload
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                status_code = resp.status
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            raw_err = b""
+            try:
+                raw_err = exc.read()
+            except OSError:
+                pass
+            detail, err_payload = _extract_error_detail(raw_err, str(exc.reason or exc.code))
+            raise DesktopHandError(
+                f"daemon 请求失败 (HTTP {exc.code}): {detail}",
+                status_code=exc.code,
+                payload=err_payload,
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise DesktopHandError(f"连接 daemon 失败: {reason}", status_code=None) from None
+
+        if not (200 <= status_code < 300):
+            detail, err_payload = _extract_error_detail(raw, f"HTTP {status_code}")
+            raise DesktopHandError(
+                f"daemon 请求失败 (HTTP {status_code}): {detail}",
+                status_code=status_code,
+                payload=err_payload,
+            )
+
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise DesktopHandError(
+                f"daemon 返回非 JSON 内容 (HTTP {status_code})",
+                status_code=status_code,
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise DesktopHandError(
+                f"daemon 返回格式异常，预期 JSON 对象 (HTTP {status_code})",
+                status_code=status_code,
+                payload=parsed,
+            )
+        return parsed
+
+    def status(self):
+        """查询 daemon 状态。"""
+        return self._request("GET", "/v1/status")
+
+    def observe(self, window=None, region=None, screenshot=False, max_nodes=None):
+        """观察指定窗口或前台窗口的控件树（可选截图）。"""
+        body = {"screenshot": bool(screenshot)}
+        if window is not None:
+            body["window"] = window
+        if region is not None:
+            body["region"] = region
+        if max_nodes is not None:
+            body["maxNodes"] = max_nodes
+        return self._request("POST", "/v1/observe", body)
+
+    def act(self, actions, goal=None, dry_run=False):
+        """批量执行动作；遇到 202 高风险挂起审批时原样返回含 pendingApproval 的 dict。"""
+        body = {
+            "actions": actions,
+            "dryRun": bool(dry_run),
+        }
+        if goal is not None:
+            body["goal"] = goal
+        return self._request("POST", "/v1/act", body)
+
+    def approve(self, batch_id, ok=True):
+        """批准或拒绝高风险挂起批次。"""
+        return self._request(
+            "POST",
+            "/v1/approve",
+            {"batchId": batch_id, "approve": bool(ok)},
+        )
+
+    def window(self, op, target=None, path=None, args=None):
+        """窗口操作：list / focus / launch / close（close 挂起返回 202 dict）。"""
+        body = {"op": op}
+        if target is not None:
+            body["target"] = target
+        if path is not None:
+            body["path"] = path
+        if args is not None:
+            body["args"] = args
+        return self._request("POST", "/v1/window", body)
+
+    def stop(self, clear=None):
+        """触发急停，中止执行并置 stopped 状态。"""
+        body = {} if clear is None else {"clear": bool(clear)}
+        return self._request("POST", "/v1/stop", body)
+
+    def resume(self):
+        """从急停状态恢复。"""
+        return self._request("POST", "/v1/resume", {})
+
+
+def status(*, base_url=None, token=None, token_file=None, timeout=DEFAULT_TIMEOUT):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).status()
+
+
+def observe(
+    window=None,
+    region=None,
+    screenshot=False,
+    max_nodes=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).observe(window=window, region=region, screenshot=screenshot, max_nodes=max_nodes)
+
+
+def act(
+    actions,
+    goal=None,
+    dry_run=False,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).act(actions=actions, goal=goal, dry_run=dry_run)
+
+
+def approve(
+    batch_id,
+    ok=True,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).approve(batch_id=batch_id, ok=ok)
+
+
+def window(
+    op,
+    target=None,
+    path=None,
+    args=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).window(op=op, target=target, path=path, args=args)
+
+
+def stop(clear=None, *, base_url=None, token=None, token_file=None, timeout=DEFAULT_TIMEOUT):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).stop(clear=clear)
+
+
+def resume(*, base_url=None, token=None, token_file=None, timeout=DEFAULT_TIMEOUT):
+    return DesktopHandClient(
+        base_url=base_url, token=token, token_file=token_file, timeout=timeout
+    ).resume()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Flick VM 侧命令行工具")
+    parser.add_argument("--base-url", default=None, help="直连 daemon URL（可选，默认走本地转发口）")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="请求超时秒数")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("status", help="查看 daemon 状态")
+
+    obs_p = sub.add_parser("observe", help="观察前台或指定窗口控件树")
+    obs_p.add_argument("--window", default=None, help='窗口目标："foreground" 或 "hwnd:pid"')
+    obs_p.add_argument("--screenshot", action="store_true", help="是否附带截图")
+    obs_p.add_argument("--max-nodes", type=int, default=None, help="最大控件节点数")
+
+    sub.add_parser("window-list", help="列出桌面窗口")
+
+    args = parser.parse_args(argv)
+    client = DesktopHandClient(base_url=args.base_url, timeout=args.timeout)
+
+    try:
+        if args.command == "status":
+            res = client.status()
+        elif args.command == "observe":
+            res = client.observe(
+                window=args.window,
+                screenshot=args.screenshot,
+                max_nodes=args.max_nodes,
+            )
+        elif args.command == "window-list":
+            res = client.window("list")
+        else:
+            parser.error(f"未知命令: {args.command}")
+            return 2
+    except DesktopHandError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
