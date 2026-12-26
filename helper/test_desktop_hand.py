@@ -102,6 +102,32 @@ class _MockDaemonServer:
 
                 if method == "POST" and self.path == "/v1/act":
                     actions = (parsed_body or {}).get("actions") or []
+                    expect = (parsed_body or {}).get("expect")
+                    if isinstance(expect, dict) and expect.get("windowTitleIncludes") == "MISMATCH":
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "contextMismatch": True,
+                                "error": '上下文不符：窗口标题 "其他窗口" 未包含 "MISMATCH"',
+                                "expected": expect,
+                                "actual": {
+                                    "windowTitle": "其他窗口",
+                                    "processName": "other.exe",
+                                },
+                            },
+                        )
+                        return
+                    if any(a.get("type") == "stop_conflict" for a in actions):
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "stopped": True,
+                                "error": "daemon 处于急停状态",
+                            },
+                        )
+                        return
                     if any(a.get("risk") == "high" for a in actions):
                         self._send_json(
                             202,
@@ -300,6 +326,48 @@ class DesktopHandClientTests(unittest.TestCase):
         )
         self.assertIn("pendingApproval", win_res)
         self.assertEqual(win_res["pendingApproval"]["batchId"], "batch_close_1")
+
+    def test_act_expect_passthrough_and_409_context_mismatch(self):
+        """验证 act 透传 expect，且 409 contextMismatch 原样返回 dict 不抛错（非 contextMismatch 的 409 仍抛错）。"""
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+
+        # 1. expect 透传且正常通过
+        expect_ok = {
+            "windowTitleIncludes": "flick",
+            "processName": "Antigravity.exe",
+            "controlNameIncludes": "Ask",
+        }
+        ok_res = client.act(
+            actions=[{"type": "wait", "ms": 10}],
+            goal="校验 expect 透传",
+            expect=expect_ok,
+        )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["expect"], expect_ok)
+
+        # 2. 409 contextMismatch 不抛错，原样返回 dict（测试模块级 dh.act）
+        expect_bad = {"windowTitleIncludes": "MISMATCH"}
+        mismatch_res = dh.act(
+            actions=[{"type": "click", "target": {"x": 10, "y": 20}}],
+            goal="测试上下文不符",
+            expect=expect_bad,
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+        )
+        self.assertIsInstance(mismatch_res, dict)
+        self.assertFalse(mismatch_res["ok"])
+        self.assertTrue(mismatch_res["contextMismatch"])
+        self.assertEqual(mismatch_res["expected"], expect_bad)
+        self.assertEqual(
+            mismatch_res["actual"],
+            {"windowTitle": "其他窗口", "processName": "other.exe"},
+        )
+        self.assertEqual(self.mock_srv.requests[-1]["body"]["expect"], expect_bad)
+
+        # 3. 409 非 contextMismatch（例如急停）仍然抛 DesktopHandError
+        with self.assertRaises(dh.DesktopHandError) as ctx:
+            client.act(actions=[{"type": "stop_conflict"}])
+        self.assertEqual(ctx.exception.status_code, 409)
 
     def test_401_raises_desktop_hand_error_without_leaking_token(self):
         """验证 401 抛 DesktopHandError，携带状态码与 daemon 错误信息，且不泄露 token。"""

@@ -62,6 +62,39 @@ function validateTarget(target, index, { optional = false } = {}) {
   }
 }
 
+export const SUPPORTED_EXPECT_FIELDS = new Set([
+  'windowTitleIncludes',
+  'processName',
+  'controlNameIncludes',
+]);
+
+function validateExpect(expect) {
+  if (expect === undefined) return;
+  if (expect === null || typeof expect !== 'object' || Array.isArray(expect)) {
+    throw new ActValidationError('expect 必须为对象');
+  }
+  const keys = Object.keys(expect);
+  if (keys.length === 0) {
+    throw new ActValidationError('expect 至少需要包含一个断言字段');
+  }
+  for (const key of keys) {
+    if (!SUPPORTED_EXPECT_FIELDS.has(key)) {
+      throw new ActValidationError(`expect 包含未知字段: "${key}"`, { field: key });
+    }
+    const val = expect[key];
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      throw new ActValidationError(`expect.${key} 必须为非空字符串`, { field: key });
+    }
+  }
+}
+
+function normalizeProcessName(name) {
+  return String(name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.exe$/i, '');
+}
+
 /**
  * 校验 POST /v1/act 请求体（步数上限 32、未知动作、参数合法性）。
  */
@@ -69,7 +102,7 @@ export function validateActRequest(body) {
   if (!body || typeof body !== 'object') {
     throw new ActValidationError('请求体必须为 JSON 对象');
   }
-  const { actions, goal, dryRun, risk } = body;
+  const { actions, goal, dryRun, risk, expect } = body;
   if (!Array.isArray(actions) || actions.length === 0) {
     throw new ActValidationError('actions 必须为非空数组');
   }
@@ -88,6 +121,7 @@ export function validateActRequest(body) {
   if (risk !== undefined && !(risk in RISK_LEVELS)) {
     throw new ActValidationError(`非法 risk 等级: ${String(risk)}`);
   }
+  validateExpect(expect);
 
   for (let i = 0; i < actions.length; i++) {
     const act = actions[i];
@@ -342,10 +376,68 @@ export function createActRunner({
     return { ok: true, point: { x: target.x, y: target.y } };
   }
 
+  function checkExpect(expect) {
+    let obs = null;
+    let observeErr = null;
+    try {
+      obs = observer.observe({ window: 'foreground', recordLast: false });
+    } catch (err) {
+      observeErr = err;
+    }
+
+    const actual = {
+      windowTitle: String(obs?.window?.title ?? ''),
+      processName: String(obs?.window?.process ?? ''),
+    };
+    const controls = Array.isArray(obs?.controls) ? obs.controls : [];
+    const reasons = [];
+
+    if (observeErr) {
+      reasons.push(observeErr instanceof Error ? observeErr.message : String(observeErr));
+    } else {
+      if (expect.windowTitleIncludes !== undefined) {
+        if (!actual.windowTitle.toLowerCase().includes(expect.windowTitleIncludes.toLowerCase())) {
+          reasons.push(
+            `窗口标题 "${actual.windowTitle}" 未包含 "${expect.windowTitleIncludes}"`
+          );
+        }
+      }
+      if (expect.processName !== undefined) {
+        if (normalizeProcessName(actual.processName) !== normalizeProcessName(expect.processName)) {
+          reasons.push(
+            `进程名 "${actual.processName}" 与预期 "${expect.processName}" 不符`
+          );
+        }
+      }
+      if (expect.controlNameIncludes !== undefined) {
+        const needle = expect.controlNameIncludes.toLowerCase();
+        const found = controls.some(
+          (c) =>
+            !isSensitiveControl(c) &&
+            typeof c?.name === 'string' &&
+            c.name.toLowerCase().includes(needle)
+        );
+        if (!found) {
+          reasons.push(
+            `前台控件树中未找到名称包含 "${expect.controlNameIncludes}" 的控件`
+          );
+        }
+      }
+    }
+
+    const ok = reasons.length === 0;
+    return {
+      ok,
+      actual,
+      window: obs?.window ?? null,
+      ...(ok ? {} : { error: `上下文不符：${reasons.join('；')}` }),
+    };
+  }
+
   return {
     async execute(body, { approved = false } = {}) {
       validateActRequest(body);
-      const { actions, goal = '', dryRun = false, risk: batchRisk } = body;
+      const { actions, goal = '', dryRun = false, risk: batchRisk, expect } = body;
 
       // 预解析控件以便风险分级和摘要
       const resolvedControls = actions.map((act) => {
@@ -356,9 +448,12 @@ export function createActRunner({
       });
       const fgWindow = native?.getForegroundWindow?.() ?? null;
 
+      // 可选 expect 上下文断言（高风险挂起判断之前、dryRun 时也核对）
+      const expectRes = expect !== undefined ? checkExpect(expect) : null;
+
       const riskEval = classifyBatchRisk(actions, {
         resolvedControls,
-        window: fgWindow,
+        window: expectRes?.window ?? fgWindow,
         batchRisk,
       });
 
@@ -369,7 +464,7 @@ export function createActRunner({
         return {
           statusCode: 200,
           body: {
-            ok: true,
+            ok: expectRes ? expectRes.ok : true,
             dryRun: true,
             risk: riskEval.risk,
             highRiskSteps: riskEval.highRiskSteps,
@@ -379,6 +474,14 @@ export function createActRunner({
               reasons: sr.reasons,
               action: stepsSummary[i],
             })),
+            ...(expectRes
+              ? {
+                  expectCheck: {
+                    ok: expectRes.ok,
+                    actual: expectRes.actual,
+                  },
+                }
+              : {}),
           },
         };
       }
@@ -391,6 +494,30 @@ export function createActRunner({
             ok: false,
             stopped: true,
             error: 'daemon 处于急停状态，请先调用 /v1/resume 恢复',
+          },
+        };
+      }
+
+      // 上下文不符：整批中止、不执行任何一步（位于高风险挂起判断之前）
+      if (expectRes && !expectRes.ok) {
+        safety.logAction({
+          tool: 'act',
+          goal,
+          risk: riskEval.risk,
+          approved,
+          steps: stepsSummary,
+          expect,
+          actual: expectRes.actual,
+          result: 'context_mismatch',
+        });
+        return {
+          statusCode: 409,
+          body: {
+            ok: false,
+            contextMismatch: true,
+            error: expectRes.error,
+            expected: expect,
+            actual: expectRes.actual,
           },
         };
       }

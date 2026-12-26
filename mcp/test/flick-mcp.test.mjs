@@ -183,6 +183,16 @@ describe('Flick MCP server', () => {
         assert.ok(tool.description.length > 0, `${tool.name} 缺少 description`);
         assert.equal(tool.inputSchema.type, 'object');
       }
+
+      const actTool = listResp.result.tools.find((t) => t.name === 'flick_act');
+      assert.match(actTool.description, /expect/);
+      assert.match(actTool.description, /防错/);
+      assert.ok(actTool.inputSchema.properties.expect);
+      assert.deepEqual(Object.keys(actTool.inputSchema.properties.expect.properties).sort(), [
+        'controlNameIncludes',
+        'processName',
+        'windowTitleIncludes',
+      ]);
     } finally {
       await client.close();
     }
@@ -257,7 +267,7 @@ describe('Flick MCP server', () => {
       assert.equal(obsRes.result.content[1].mimeType, 'image/png');
       assert.equal(obsRes.result.content[1].data, 'iVBORw0KGgo=');
 
-      // 3. flick_act（含 goal / dryRun / risk）
+      // 3. flick_act（含 goal / dryRun / risk / expect）
       const actRes = await client.request('tools/call', {
         name: 'flick_act',
         arguments: {
@@ -265,6 +275,11 @@ describe('Flick MCP server', () => {
           goal: '点击确定',
           dryRun: true,
           risk: 'medium',
+          expect: {
+            windowTitleIncludes: 'flick',
+            processName: 'Antigravity.exe',
+            controlNameIncludes: '确定',
+          },
         },
       });
       assert.equal(actRes.result.isError, false);
@@ -274,6 +289,11 @@ describe('Flick MCP server', () => {
         goal: '点击确定',
         dryRun: true,
         risk: 'medium',
+        expect: {
+          windowTitleIncludes: 'flick',
+          processName: 'Antigravity.exe',
+          controlNameIncludes: '确定',
+        },
       });
 
       // 4. flick_window
@@ -366,6 +386,55 @@ describe('Flick MCP server', () => {
       // 严格校验：MCP server 绝不擅自发起 /v1/approve 请求
       assert.equal(stub.requests.filter((r) => r.url === '/v1/approve').length, 0);
       assert.equal(stub.requests.length, 1);
+    } finally {
+      await client.close();
+      await stub.close();
+    }
+  });
+
+  it('flick_act 收到 409 contextMismatch 时透传 expect 并返回清晰拦截详情', async () => {
+    const token = 'secret-409-token';
+    const expectedCtx = { windowTitleIncludes: 'flick', processName: 'Antigravity.exe' };
+    const stub = await startStubDaemon({
+      expectedToken: token,
+      onRequest(req) {
+        if (req.url === '/v1/act') {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              contextMismatch: true,
+              error: '上下文不符：窗口标题 "other - Antigravity" 未包含 "flick"',
+              expected: req.body.expect,
+              actual: { windowTitle: 'other - Antigravity', processName: 'Antigravity.exe' },
+            },
+          };
+        }
+        return { statusCode: 200, body: { ok: true } };
+      },
+    });
+
+    const client = spawnMcpClient({
+      FLICK_TARGET_HOST: '127.0.0.1',
+      FLICK_PORT: String(stub.port),
+      FLICK_TOKEN: token,
+    });
+
+    try {
+      const res = await client.request('tools/call', {
+        name: 'flick_act',
+        arguments: {
+          actions: [{ type: 'click', target: { x: 10, y: 10 } }],
+          expect: expectedCtx,
+        },
+      });
+
+      assert.equal(res.result.isError, true);
+      const text = res.result.content[0].text;
+      assert.match(text, /contextMismatch/);
+      assert.match(text, /上下文不符/);
+      assert.match(text, /other - Antigravity/);
+      assert.deepEqual(stub.requests[0].body.expect, expectedCtx);
     } finally {
       await client.close();
       await stub.close();

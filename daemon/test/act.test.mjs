@@ -12,7 +12,7 @@ import { SafetyManager } from '../src/safety.mjs';
 import { chunkUnicodeText, createInjector } from '../src/inject.mjs';
 import { KEYEVENTF, VK } from '../src/native.mjs';
 
-function makeEnv({ initialControls = [], windowProc = 'app.exe' } = {}) {
+function makeEnv({ initialControls = [], windowTitle = 'TestApp', windowProc = 'app.exe' } = {}) {
   let controls = initialControls;
   let tick = 50000;
   let lastInput = 1000;
@@ -31,7 +31,7 @@ function makeEnv({ initialControls = [], windowProc = 'app.exe' } = {}) {
     getForegroundWindow: () => ({
       hwnd: fgHwnd,
       pid: 999,
-      title: 'TestApp',
+      title: windowTitle,
       process: windowProc,
       rect: { x: 0, y: 0, width: 1280, height: 800 },
     }),
@@ -39,7 +39,7 @@ function makeEnv({ initialControls = [], windowProc = 'app.exe' } = {}) {
     getWindowInfo: (h) => ({
       hwnd: h,
       pid: 999,
-      title: 'TestApp',
+      title: windowTitle,
       process: windowProc,
       rect: { x: 0, y: 0, width: 1280, height: 800 },
     }),
@@ -441,4 +441,237 @@ test('key + waitFor 期间子焦点异步落定后刷新 expectedFocus，后续 
   assert.equal(res.body.results[0].ok, true);
   assert.equal(res.body.results[1].ok, true);
   assert.equal(res.body.results[2].ok, true);
+});
+
+test('expect 结构校验：非对象、空对象、未知字段、空字符串或非字符串均报 ActValidationError', () => {
+  const baseActions = [{ type: 'wait', ms: 10 }];
+
+  // 合法 expect 通过
+  assert.equal(
+    validateActRequest({ actions: baseActions, expect: { windowTitleIncludes: 'flick' } }),
+    true
+  );
+  assert.equal(
+    validateActRequest({
+      actions: baseActions,
+      expect: {
+        windowTitleIncludes: 'flick',
+        processName: 'Antigravity.exe',
+        controlNameIncludes: 'Ask',
+      },
+    }),
+    true
+  );
+
+  // 非法结构拒绝
+  for (const badExpect of [
+    null,
+    'flick',
+    123,
+    ['flick'],
+    {},
+    { unknownField: 'abc' },
+    { windowTitleIncludes: '' },
+    { windowTitleIncludes: '   ' },
+    { windowTitleIncludes: 42 },
+    { processName: '' },
+    { processName: null },
+    { controlNameIncludes: '  ' },
+    { windowTitleIncludes: 'ok', extra: 'nope' },
+  ]) {
+    assert.throws(
+      () => validateActRequest({ actions: baseActions, expect: badExpect }),
+      ActValidationError
+    );
+  }
+});
+
+test('expect 标题不符：在高风险挂起判断之前整批中止、零步执行、返回 409 并写脱敏日志', async () => {
+  const env = makeEnv({
+    windowTitle: 'other-repo - Antigravity',
+    windowProc: 'Antigravity.exe',
+    initialControls: [
+      { role: 'button', name: '发送', rect: { x: 20, y: 20, width: 80, height: 30 }, enabled: true, focused: false },
+    ],
+  });
+  env.observer.observe();
+
+  const secretText = 'top-secret-plaintext-12345';
+  const expect = { windowTitleIncludes: 'flick' };
+  const res = await env.actRunner.execute({
+    goal: '在 flick 项目发送消息',
+    expect,
+    actions: [
+      { type: 'type', text: secretText },
+      { type: 'click', target: { control: 'c1' } },
+    ],
+  });
+
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.ok, false);
+  assert.equal(res.body.contextMismatch, true);
+  assert.match(res.body.error, /^上下文不符：/);
+  assert.deepEqual(res.body.expected, expect);
+  assert.deepEqual(res.body.actual, {
+    windowTitle: 'other-repo - Antigravity',
+    processName: 'Antigravity.exe',
+  });
+  // 零步执行，且未进入高风险挂起队列
+  assert.equal(env.sentBatches.length, 0);
+  assert.equal(env.safety.pendingCount(), 0);
+
+  // 动作日志包含 context_mismatch 且不含敏感原文
+  const mismatchLog = env.logs.find((e) => e.tool === 'act' && e.result === 'context_mismatch');
+  assert.ok(mismatchLog, '应写入 result: context_mismatch 日志');
+  assert.equal(JSON.stringify(mismatchLog).includes(secretText), false);
+});
+
+test('expect 进程名校验：进程不符返回 409，大小写不敏感且容忍 .exe 后缀差异', async () => {
+  const env = makeEnv({
+    windowTitle: 'flick - Antigravity',
+    windowProc: 'Antigravity.exe',
+  });
+
+  // 进程不符 -> 409 且零步执行
+  const mismatch = await env.actRunner.execute({
+    expect: { processName: 'notepad.exe' },
+    actions: [{ type: 'click', target: { x: 50, y: 50 } }],
+  });
+  assert.equal(mismatch.statusCode, 409);
+  assert.equal(mismatch.body.ok, false);
+  assert.equal(mismatch.body.contextMismatch, true);
+  assert.deepEqual(mismatch.body.actual, {
+    windowTitle: 'flick - Antigravity',
+    processName: 'Antigravity.exe',
+  });
+  assert.equal(env.sentBatches.length, 0);
+
+  // 进程名大小写不同且省略 .exe -> 正常执行
+  const okNoExe = await env.actRunner.execute({
+    expect: { processName: 'antigravity' },
+    actions: [{ type: 'click', target: { x: 50, y: 50 } }],
+  });
+  assert.equal(okNoExe.statusCode, 200);
+  assert.equal(okNoExe.body.ok, true);
+  assert.ok(env.sentBatches.length > 0);
+
+  // 前台进程无 .exe、expect 带 .EXE -> 同样正常执行
+  const envNoExe = makeEnv({
+    windowTitle: 'Code',
+    windowProc: 'code',
+  });
+  const okWithExe = await envNoExe.actRunner.execute({
+    expect: { processName: 'CODE.EXE' },
+    actions: [{ type: 'wait', ms: 1 }],
+  });
+  assert.equal(okWithExe.statusCode, 200);
+  assert.equal(okWithExe.body.ok, true);
+});
+
+test('expect 控件名不符返回 409（且不匹配已脱敏密码控件）', async () => {
+  const env = makeEnv({
+    windowTitle: '设置窗口',
+    windowProc: 'settings.exe',
+    initialControls: [
+      { role: 'button', name: '取消', rect: { x: 10, y: 10, width: 60, height: 24 }, enabled: true, focused: false },
+      { role: 'password', name: '保存密码', isPassword: true, rect: { x: 10, y: 50, width: 120, height: 24 }, enabled: true, focused: false },
+    ],
+  });
+
+  const res = await env.actRunner.execute({
+    expect: { controlNameIncludes: '保存' },
+    actions: [{ type: 'click', target: { x: 20, y: 20 } }],
+  });
+
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.ok, false);
+  assert.equal(res.body.contextMismatch, true);
+  assert.match(res.body.error, /^上下文不符：/);
+  assert.equal(env.sentBatches.length, 0);
+});
+
+test('expect 全部条件相符时正常执行且保留原有控件定位', async () => {
+  const env = makeEnv({
+    windowTitle: 'Workspace: Flick - Antigravity',
+    windowProc: 'Antigravity.exe',
+    initialControls: [
+      { role: 'button', name: '运行测试', rect: { x: 100, y: 100, width: 80, height: 30 }, enabled: true, focused: false },
+    ],
+  });
+  env.observer.observe();
+
+  const res = await env.actRunner.execute({
+    goal: '点击运行测试',
+    expect: {
+      windowTitleIncludes: 'flick',
+      processName: 'antigravity',
+      controlNameIncludes: '运行',
+    },
+    actions: [{ type: 'click', target: { control: 'c1' } }],
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.ok, true);
+  assert.equal(res.body.results.length, 1);
+  assert.equal(res.body.results[0].ok, true);
+  assert.ok(env.sentBatches.length > 0);
+});
+
+test('dryRun 附带 expectCheck：相符与不符均返回风险汇报且不执行任何一步', async () => {
+  const env = makeEnv({
+    windowTitle: 'flick - Antigravity',
+    windowProc: 'Antigravity.exe',
+    initialControls: [
+      { role: 'button', name: '确认支付', rect: { x: 100, y: 100, width: 80, height: 30 }, enabled: true, focused: false },
+    ],
+  });
+  env.observer.observe();
+
+  // 1. dryRun + expect 相符
+  const okDry = await env.actRunner.execute({
+    goal: '预检相符',
+    dryRun: true,
+    expect: {
+      windowTitleIncludes: 'FLICK',
+      processName: 'antigravity',
+      controlNameIncludes: '支付',
+    },
+    actions: [{ type: 'click', target: { control: 'c1' } }],
+  });
+  assert.equal(okDry.statusCode, 200);
+  assert.equal(okDry.body.ok, true);
+  assert.equal(okDry.body.dryRun, true);
+  assert.equal(okDry.body.risk, 'high');
+  assert.deepEqual(okDry.body.highRiskSteps, [0]);
+  assert.deepEqual(okDry.body.expectCheck, {
+    ok: true,
+    actual: {
+      windowTitle: 'flick - Antigravity',
+      processName: 'Antigravity.exe',
+    },
+  });
+  assert.equal(env.sentBatches.length, 0);
+
+  // 2. dryRun + expect 不符：ok:false、expectCheck.ok:false，但仍返回完整风险汇报
+  const badDry = await env.actRunner.execute({
+    goal: '预检不符',
+    dryRun: true,
+    expect: { windowTitleIncludes: 'other-project' },
+    actions: [{ type: 'click', target: { control: 'c1' } }],
+  });
+  assert.equal(badDry.statusCode, 200);
+  assert.equal(badDry.body.ok, false);
+  assert.equal(badDry.body.dryRun, true);
+  assert.equal(badDry.body.risk, 'high');
+  assert.deepEqual(badDry.body.highRiskSteps, [0]);
+  assert.equal(badDry.body.steps.length, 1);
+  assert.deepEqual(badDry.body.expectCheck, {
+    ok: false,
+    actual: {
+      windowTitle: 'flick - Antigravity',
+      processName: 'Antigravity.exe',
+    },
+  });
+  assert.equal(env.sentBatches.length, 0);
+  assert.equal(env.safety.pendingCount(), 0);
 });

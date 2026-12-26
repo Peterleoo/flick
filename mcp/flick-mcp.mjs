@@ -70,7 +70,7 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_act',
     description:
-      '批量执行桌面键鼠动作（最多 32 步，支持控件编号执行前复核与位移重定位、焦点守卫与忙碌让行）。安全语义：命中高风险动作（如发送/删除/付款/支付/提交等按钮、文件管理器 Delete、或显式 risk:"high"）时，daemon 会整批返回 HTTP 202 挂起且不执行任何一步，必须经人工确认后再调用 flick_approve 执行，绝不自动批准。',
+      '批量执行桌面键鼠动作（最多 32 步，支持控件编号执行前复核与位移重定位、焦点守卫与忙碌让行）。防错执行闸：建议传入 expect（windowTitleIncludes / processName / controlNameIncludes）在执行前核对前台窗口上下文，任一不符即整批中止（HTTP 409 contextMismatch），防止误操作错误窗口或错误项目。安全语义：命中高风险动作（如发送/删除/付款/支付/提交等按钮、文件管理器 Delete、或显式 risk:"high"）时，daemon 会整批返回 HTTP 202 挂起且不执行任何一步，必须经人工确认后再调用 flick_approve 执行，绝不自动批准。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,6 +175,29 @@ export const TOOLS = Object.freeze([
           type: 'string',
           enum: ['low', 'medium', 'high'],
           description: '整批显式声明风险等级（仅允许向上升级，不可降级 daemon 判定）。',
+        },
+        expect: {
+          type: 'object',
+          description:
+            '防错执行闸上下文断言：执行前核对前台窗口，任一不符整批中止（HTTP 409 contextMismatch），避免误点/误输入到错误窗口或项目。',
+          properties: {
+            windowTitleIncludes: {
+              type: 'string',
+              minLength: 1,
+              description: '前台窗口标题须包含该子串（大小写不敏感）。',
+            },
+            processName: {
+              type: 'string',
+              minLength: 1,
+              description: '前台窗口进程名须相等（大小写不敏感，容忍 .exe 后缀差异）。',
+            },
+            controlNameIncludes: {
+              type: 'string',
+              minLength: 1,
+              description: '前台窗口控件树中须存在名称包含该子串的控件。',
+            },
+          },
+          additionalProperties: false,
         },
       },
       required: ['actions'],
@@ -494,6 +517,12 @@ function formatDaemonErrorResult(resp) {
     );
   }
   if (statusCode === 409) {
+    if (data && typeof data === 'object' && data.contextMismatch) {
+      return makeTextResult(
+        `Flick 防错执行闸拦截（HTTP 409 contextMismatch，未执行任何步骤）：${String(detail)}\n\n${JSON.stringify(data, null, 2)}`,
+        true
+      );
+    }
     return makeTextResult(`Flick daemon 拒绝执行（HTTP 409）：${String(detail)}`, true);
   }
   return makeTextResult(`Flick daemon 请求失败（HTTP ${statusCode}）：${String(detail)}`, true);
@@ -573,6 +602,7 @@ export function createMcpHandler({
       if (args.goal !== undefined) body.goal = args.goal;
       if (args.dryRun !== undefined) body.dryRun = Boolean(args.dryRun);
       if (args.risk !== undefined) body.risk = args.risk;
+      if (args.expect !== undefined) body.expect = args.expect;
 
       const resp = await callDaemon('POST', '/v1/act', body);
       if (resp.statusCode === 202) {

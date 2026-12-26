@@ -203,7 +203,9 @@ export function createObserver({ native, uia, capture, safety } = {}) {
         result.screenshot = capture.captureRegion(region);
       }
 
-      lastObservation = result;
+      if (params.recordLast !== false) {
+        lastObservation = result;
+      }
       safety?.logAction({
         tool: 'observe',
         risk: 'low',

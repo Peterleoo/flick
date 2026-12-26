@@ -244,6 +244,13 @@ class DesktopHandClient:
             except OSError:
                 pass
             detail, err_payload = _extract_error_detail(raw_err, str(exc.reason or exc.code))
+            # 409 contextMismatch 为防错执行闸正常拦截结果，与 202 同类原样返回 dict，不抛错
+            if (
+                exc.code == 409
+                and isinstance(err_payload, dict)
+                and err_payload.get("contextMismatch") is True
+            ):
+                return err_payload
             raise DesktopHandError(
                 f"daemon 请求失败 (HTTP {exc.code}): {detail}",
                 status_code=exc.code,
@@ -292,14 +299,16 @@ class DesktopHandClient:
             body["maxNodes"] = max_nodes
         return self._request("POST", "/v1/observe", body)
 
-    def act(self, actions, goal=None, dry_run=False):
-        """批量执行动作；遇到 202 高风险挂起审批时原样返回含 pendingApproval 的 dict。"""
+    def act(self, actions, goal=None, dry_run=False, expect=None):
+        """批量执行动作；遇到 202 高风险挂起审批或 409 contextMismatch 时原样返回 dict。"""
         body = {
             "actions": actions,
             "dryRun": bool(dry_run),
         }
         if goal is not None:
             body["goal"] = goal
+        if expect is not None:
+            body["expect"] = expect
         return self._request("POST", "/v1/act", body)
 
     def approve(self, batch_id, ok=True):
@@ -357,6 +366,7 @@ def act(
     actions,
     goal=None,
     dry_run=False,
+    expect=None,
     *,
     base_url=None,
     token=None,
@@ -365,7 +375,7 @@ def act(
 ):
     return DesktopHandClient(
         base_url=base_url, token=token, token_file=token_file, timeout=timeout
-    ).act(actions=actions, goal=goal, dry_run=dry_run)
+    ).act(actions=actions, goal=goal, dry_run=dry_run, expect=expect)
 
 
 def approve(

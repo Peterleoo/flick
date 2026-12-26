@@ -28,6 +28,7 @@ agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|
 
 ## 安全闸
 
+- **防错执行闸（`expect` 上下文断言）**：`POST /v1/act`（及 `helper/desktop_hand.py` 的 `act(..., expect=...)`、MCP `flick_act`）支持可选 `expect: { windowTitleIncludes?, processName?, controlNameIncludes? }`。执行前（高风险挂起判断之前，`dryRun` 时也会核对）自动做一次前台窗口 `observe` 校验：`windowTitleIncludes` 大小写不敏感子串匹配标题、`processName` 大小写不敏感匹配进程名（容忍 `.exe` 后缀差异）、`controlNameIncludes` 核对前台控件树存在对应名称控件。任一不符整批中止、零步执行，返回 `HTTP 409` `{ ok: false, contextMismatch: true, error, expected, actual }` 并记录脱敏日志（`result: "context_mismatch"`）；`dryRun` 时返回 `expectCheck: { ok, actual }` 并保留完整风险汇报。Python helper 遇到 `409 contextMismatch` 与 `202` 一样原样返回 dict 不抛错。不传 `expect` 时行为保持不变。派单防错规范与示例见 [docs/派单模板.md](docs/派单模板.md)。
 - **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
 - **Esc 急停**：后台轮询物理 Esc（查 GetAsyncKeyState 高低位，短按也抓），按下立即中止当前批、取消挂起审批；`/v1/stop` 远程停、`/v1/resume` 恢复。
 - **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
