@@ -7,6 +7,8 @@ import {
   computeIndicatorView,
   createIndicator,
   DEFAULT_BORDER_THICKNESS_PX,
+  DEFAULT_RING_LABEL,
+  DEFAULT_RING_OFFSET_GAP_PX,
   DEFAULT_RING_PADDING_PX,
   DEFAULT_RING_RADIUS_PX,
   DEFAULT_RING_THICKNESS_PX,
@@ -19,7 +21,12 @@ import {
   truncateGoal,
   WS_EX,
 } from '../src/indicator.mjs';
-import { buildRingPixelsBGRA, createNative } from '../src/native.mjs';
+import {
+  buildRingPixelsBGRA,
+  createNative,
+  extractTextMaskFromBGRA,
+  recenterTextMask,
+} from '../src/native.mjs';
 import { SafetyManager, VK_ESCAPE } from '../src/safety.mjs';
 import { createObserver } from '../src/observe.mjs';
 import { createInjector } from '../src/inject.mjs';
@@ -236,7 +243,14 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
   assert.equal(keepView.cursorRing.visible, true);
   assert.deepEqual(keepView.cursorRing.colorRgb, INDICATOR_COLORS['idle-keep']);
   assert.equal(keepView.cursorRing.radiusPx, DEFAULT_RING_RADIUS_PX);
+  assert.ok(
+    DEFAULT_RING_RADIUS_PX * 2 >= 64 && DEFAULT_RING_RADIUS_PX * 2 <= 76,
+    '默认圆环直径应在 64-76px 区间'
+  );
   assert.equal(keepView.cursorRing.thicknessPx, DEFAULT_RING_THICKNESS_PX);
+  assert.equal(keepView.cursorRing.offsetGapPx, DEFAULT_RING_OFFSET_GAP_PX);
+  assert.equal(keepView.cursorRing.label, DEFAULT_RING_LABEL);
+  assert.equal(keepView.cursorRing.label, 'Peter');
   assert.equal(keepView.cursorRing.exStyle, OVERLAY_EX_STYLE);
   assert.equal(keepView.banner.visible, false);
 
@@ -248,6 +262,7 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
   assert.deepEqual(actingView.border.colorRgb, INDICATOR_COLORS.acting);
   assert.equal(actingView.cursorRing.visible, true);
   assert.deepEqual(actingView.cursorRing.colorRgb, INDICATOR_COLORS.acting);
+  assert.equal(actingView.cursorRing.label, 'Peter');
   assert.equal(actingView.banner.visible, false);
   assert.equal(actingView.banner.text, '');
 
@@ -258,6 +273,7 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
   assert.notDeepEqual(approvalView.border.colorRgb, actingView.border.colorRgb);
   assert.equal(approvalView.cursorRing.visible, true);
   assert.deepEqual(approvalView.cursorRing.colorRgb, INDICATOR_COLORS.approval);
+  assert.equal(approvalView.cursorRing.label, 'Peter');
   assert.equal(approvalView.banner.visible, true);
   assert.equal(approvalView.banner.text, '待审批: 确认支付 · 按 Esc 急停');
 
@@ -267,6 +283,7 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
   assert.deepEqual(stoppedView.border.colorRgb, INDICATOR_COLORS.stopped);
   assert.equal(stoppedView.cursorRing.visible, true);
   assert.deepEqual(stoppedView.cursorRing.colorRgb, INDICATOR_COLORS.stopped);
+  assert.equal(stoppedView.cursorRing.label, 'Peter');
   assert.equal(stoppedView.banner.visible, false);
   assert.deepEqual(stoppedView.tray.colorRgb, INDICATOR_COLORS.stopped);
 
@@ -281,25 +298,83 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
     { edge: 'right', x: 1916, y: 4, width: 4, height: 1072 },
   ]);
 
-  // 光标圆环矩形居中（含多屏负坐标与默认参数）
+  // 光标圆环位置计算：默认在光标右侧（中心偏移 = 环半径 + 14px，与光标不重叠）
   const defaultSize = (DEFAULT_RING_RADIUS_PX + DEFAULT_RING_PADDING_PX) * 2;
-  assert.deepEqual(computeCursorRingRect({ x: 100, y: 200 }), {
-    x: 100 - defaultSize / 2,
-    y: 200 - defaultSize / 2,
+  const defaultHalf = defaultSize / 2;
+  const defaultCenterOffset = DEFAULT_RING_RADIUS_PX + DEFAULT_RING_OFFSET_GAP_PX;
+  const screen1080 = { x: 0, y: 0, width: 1920, height: 1080 };
+
+  const rightRect = computeCursorRingRect({ x: 500, y: 300 }, { screenRect: screen1080 });
+  assert.deepEqual(rightRect, {
+    x: 500 + defaultCenterOffset - defaultHalf,
+    y: 300 - defaultHalf,
     width: defaultSize,
     height: defaultSize,
+    side: 'right',
   });
-  assert.deepEqual(computeCursorRingRect({ x: -500, y: -120 }, { radius: 18, padding: 2 }), {
-    x: -520,
-    y: -140,
-    width: 40,
-    height: 40,
-  });
-  assert.deepEqual(computeCursorRingRect(null, { radius: 10, padding: 2 }), {
-    x: -12,
+  // 验证圆环中心在光标右方（半径+14px）且外圆左边缘不与光标重叠
+  const rightRingCenterX = rightRect.x + defaultHalf;
+  assert.equal(rightRingCenterX - 500, DEFAULT_RING_RADIUS_PX + DEFAULT_RING_OFFSET_GAP_PX);
+  assert.equal(rightRingCenterX - DEFAULT_RING_RADIUS_PX, 500 + DEFAULT_RING_OFFSET_GAP_PX);
+
+  // 右边缘临界：刚好不超出 1920 时仍在右侧，再右移 1px 自动翻到光标左侧避免出屏
+  const maxRightCursorX = 1920 - defaultSize - (defaultCenterOffset - defaultHalf);
+  const edgeRight = computeCursorRingRect(
+    { x: maxRightCursorX, y: 300 },
+    { screenRect: screen1080 }
+  );
+  assert.equal(edgeRight.side, 'right');
+  assert.equal(edgeRight.x + edgeRight.width, 1920);
+
+  const flippedLeft = computeCursorRingRect(
+    { x: maxRightCursorX + 1, y: 300 },
+    { screenRect: screen1080 }
+  );
+  assert.equal(flippedLeft.side, 'left');
+  assert.equal(flippedLeft.x, maxRightCursorX + 1 - defaultCenterOffset - defaultHalf);
+  assert.ok(flippedLeft.x + flippedLeft.width <= 1920, '翻转到左侧后不得超出屏幕右边缘');
+  assert.equal(
+    maxRightCursorX + 1 - (flippedLeft.x + defaultHalf + DEFAULT_RING_RADIUS_PX),
+    DEFAULT_RING_OFFSET_GAP_PX,
+    '翻转到左侧后圆环外沿与光标保持 14px 间距不重叠'
+  );
+
+  // 光标贴紧最右边缘 (1919, 10) 时向左翻转且垂直钳制在屏幕内
+  const cornerRect = computeCursorRingRect({ x: 1919, y: 10 }, { screenRect: screen1080 });
+  assert.equal(cornerRect.side, 'left');
+  assert.ok(cornerRect.x >= 0 && cornerRect.x + cornerRect.width <= 1920);
+  assert.equal(cornerRect.y, 0);
+
+  // 多屏负坐标支持（无 screenRect 与虚拟桌面跨越负坐标）
+  assert.deepEqual(
+    computeCursorRingRect({ x: -500, y: -120 }, { radius: 34, padding: 2, offsetGap: 14 }),
+    {
+      x: -500 + 48 - 36,
+      y: -120 - 36,
+      width: 72,
+      height: 72,
+      side: 'right',
+    }
+  );
+  const dualScreen = { x: -1920, y: 0, width: 3840, height: 1080 };
+  assert.equal(
+    computeCursorRingRect({ x: -20, y: 300 }, { screenRect: dualScreen }).side,
+    'right',
+    '双屏中间边界不应误翻转'
+  );
+  assert.equal(
+    computeCursorRingRect({ x: 1890, y: 300 }, { screenRect: dualScreen }).side,
+    'left',
+    '双屏最右边缘应翻转到左侧'
+  );
+
+  // cursorPos 缺失时安全回退 (0, 0)
+  assert.deepEqual(computeCursorRingRect(null, { radius: 10, padding: 2, offsetGap: 14 }), {
+    x: 12,
     y: -12,
     width: 24,
     height: 24,
+    side: 'right',
   });
 
   // 右下角避开底部 40px 任务栏（workArea.height = 1040）
@@ -307,47 +382,142 @@ test('纯逻辑：五状态视图模型、overlay 扩展样式、四边矩形、
   assert.deepEqual(pos, { x: 1604, y: 984 });
 });
 
-test('纯逻辑：buildRingPixelsBGRA 生成空心透明底抗锯齿预乘 BGRA 圆环像素', () => {
-  const size = 44;
-  const radius = 20;
-  const thickness = 4;
-  const colorRgb = [37, 99, 235];
-  const alpha = 235;
-  const buf = buildRingPixelsBGRA({ size, radius, thickness, colorRgb, alpha });
+test('纯逻辑：buildRingPixelsBGRA 生成透明底抗锯齿圆环 + 环内「Peter」文字预乘 BGRA 像素与多状态色', () => {
+  const radius = DEFAULT_RING_RADIUS_PX;
+  const thickness = DEFAULT_RING_THICKNESS_PX;
+  const size = (radius + DEFAULT_RING_PADDING_PX) * 2;
+  const center = size / 2;
+  const innerR = radius - thickness;
 
-  assert.equal(buf.length, size * size * 4);
+  // 验证 4 个显示圆环的状态颜色均满足预乘 BGRA 约束、透明底与环内「Peter」文字像素非空
+  const activeStates = ['acting', 'idle-keep', 'approval', 'stopped'];
+  for (const state of activeStates) {
+    const view = computeIndicatorView(state, '测试');
+    const colorRgb = view.cursorRing.colorRgb;
+    const alpha = view.cursorRing.alpha;
+    const buf = buildRingPixelsBGRA({
+      size,
+      radius,
+      thickness,
+      colorRgb,
+      alpha,
+      label: view.cursorRing.label,
+    });
 
-  const pxAt = (x, y) => {
-    const off = (y * size + x) * 4;
-    return { b: buf[off], g: buf[off + 1], r: buf[off + 2], a: buf[off + 3] };
-  };
+    assert.equal(buf.length, size * size * 4);
 
-  // 圆心空心透明（不遮挡系统指针尖端），四角也完全透明
-  assert.deepEqual(pxAt(22, 22), { b: 0, g: 0, r: 0, a: 0 });
-  assert.deepEqual(pxAt(0, 0), { b: 0, g: 0, r: 0, a: 0 });
-  assert.deepEqual(pxAt(size - 1, size - 1), { b: 0, g: 0, r: 0, a: 0 });
+    const pxAt = (x, y) => {
+      const off = (y * size + x) * 4;
+      return { b: buf[off], g: buf[off + 1], r: buf[off + 2], a: buf[off + 3] };
+    };
 
-  // 圆环带中线像素（中心 22, 半径 16..20 -> x=40, y=22 处 dist≈18.5）应达到满 alpha 且预乘准确
-  const ringPx = pxAt(40, 22);
-  assert.equal(ringPx.a, alpha);
-  assert.equal(ringPx.b, Math.round((colorRgb[2] * alpha) / 255));
-  assert.equal(ringPx.g, Math.round((colorRgb[1] * alpha) / 255));
-  assert.equal(ringPx.r, Math.round((colorRgb[0] * alpha) / 255));
+    // 四角完全透明（透明底）
+    assert.deepEqual(pxAt(0, 0), { b: 0, g: 0, r: 0, a: 0 });
+    assert.deepEqual(pxAt(size - 1, 0), { b: 0, g: 0, r: 0, a: 0 });
+    assert.deepEqual(pxAt(0, size - 1), { b: 0, g: 0, r: 0, a: 0 });
+    assert.deepEqual(pxAt(size - 1, size - 1), { b: 0, g: 0, r: 0, a: 0 });
 
-  // 全图满足 UpdateLayeredWindow AC_SRC_ALPHA 预乘约束（B,G,R <= A）且存在抗锯齿过渡像素
-  let partialCount = 0;
-  let opaqueRingCount = 0;
-  for (let i = 0; i < buf.length; i += 4) {
-    const b = buf[i];
-    const g = buf[i + 1];
-    const r = buf[i + 2];
-    const a = buf[i + 3];
-    assert.ok(b <= a && g <= a && r <= a, '预乘 BGRA 通道不得超过 alpha');
-    if (a > 0 && a < alpha) partialCount++;
-    if (a === alpha) opaqueRingCount++;
+    // 圆环内部上方/下方无字区域仍保持完全透明底
+    assert.deepEqual(pxAt(Math.floor(center), Math.floor(center - innerR + 6)), {
+      b: 0,
+      g: 0,
+      r: 0,
+      a: 0,
+    });
+    assert.deepEqual(pxAt(Math.floor(center), Math.floor(center + innerR - 6)), {
+      b: 0,
+      g: 0,
+      r: 0,
+      a: 0,
+    });
+
+    // 圆环带中线像素（右侧 x = center + radius - 2）应达到满状态色与准确预乘
+    const ringSampleX = Math.floor(center + radius - thickness / 2);
+    const ringPx = pxAt(ringSampleX, Math.floor(center));
+    assert.equal(ringPx.a, alpha);
+    assert.equal(ringPx.b, Math.round((colorRgb[2] * alpha) / 255));
+    assert.equal(ringPx.g, Math.round((colorRgb[1] * alpha) / 255));
+    assert.equal(ringPx.r, Math.round((colorRgb[0] * alpha) / 255));
+
+    // 统计环内文字像素（dist < innerR - 2）与全图预乘约束
+    let innerNonEmptyCount = 0;
+    let innerWhiteOutlineCount = 0;
+    let partialCount = 0;
+    let minTextX = size;
+    let maxTextX = -1;
+    let minTextY = size;
+    let maxTextY = -1;
+
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const px = pxAt(x, y);
+        assert.ok(px.b <= px.a && px.g <= px.a && px.r <= px.a, '预乘 BGRA 通道不得超过 alpha');
+        if (px.a > 0 && px.a < alpha) partialCount++;
+        const dist = Math.hypot(x + 0.5 - center, y + 0.5 - center);
+        if (dist < innerR - 2 && px.a > 0) {
+          innerNonEmptyCount++;
+          if (x < minTextX) minTextX = x;
+          if (x > maxTextX) maxTextX = x;
+          if (y < minTextY) minTextY = y;
+          if (y > maxTextY) maxTextY = y;
+          // 白色描边像素的三通道接近且偏亮
+          if (px.a > 100 && px.r >= px.a * 0.85 && px.g >= px.a * 0.85 && px.b >= px.a * 0.85) {
+            innerWhiteOutlineCount++;
+          }
+        }
+      }
+    }
+
+    assert.ok(innerNonEmptyCount > 80, `${state} 环内「Peter」文字绘制像素应非空且清晰`);
+    assert.ok(innerWhiteOutlineCount > 20, `${state} 环内文字应包含白色抗锯齿描边保证可读性`);
+    assert.ok(partialCount > 0, `${state} 圆环与文字边缘应具备抗锯齿过渡像素`);
+    const textCenterX = (minTextX + maxTextX + 1) / 2;
+    const textCenterY = (minTextY + maxTextY + 1) / 2;
+    assert.ok(Math.abs(textCenterX - center) <= 2, `${state} 文字应水平居中`);
+    assert.ok(Math.abs(textCenterY - center) <= 2, `${state} 文字应垂直居中`);
   }
-  assert.ok(opaqueRingCount > 100, '圆环主体像素数应充足');
-  assert.ok(partialCount > 0, '圆环内外边缘应具备抗锯齿过渡像素');
+
+  // 空 label 时环内完全透明
+  const emptyLabelBuf = buildRingPixelsBGRA({
+    size,
+    radius,
+    thickness,
+    colorRgb: INDICATOR_COLORS.acting,
+    alpha: 235,
+    label: '',
+  });
+  const centerOff = (Math.floor(center) * size + Math.floor(center)) * 4;
+  assert.equal(emptyLabelBuf[centerOff + 3], 0);
+
+  // GDI 黑底白字掩码提取 + 光学居中 + 合成链路验证
+  const rawGdiBgra = Buffer.alloc(size * size * 4);
+  // 模拟 GDI 在偏上方绘制一块 12x6 的白色文字墨迹
+  for (let y = 10; y < 16; y++) {
+    for (let x = 20; x < 32; x++) {
+      const off = (y * size + x) * 4;
+      rawGdiBgra[off] = 255;
+      rawGdiBgra[off + 1] = 255;
+      rawGdiBgra[off + 2] = 255;
+      rawGdiBgra[off + 3] = 0; // GDI DrawTextW 会把 alpha 字节清零
+    }
+  }
+  const extracted = extractTextMaskFromBGRA(rawGdiBgra, size, size);
+  const centeredMask = recenterTextMask(extracted, size, size);
+  assert.ok(centeredMask, '非空 GDI 文字掩码应成功居中');
+  assert.equal(centeredMask[Math.floor(center) * size + Math.floor(center)], 255);
+  assert.equal(centeredMask[12 * size + 25], 0, '旧偏置位置应已被平移至中心');
+
+  const gdiComposited = buildRingPixelsBGRA({
+    size,
+    radius,
+    thickness,
+    colorRgb: INDICATOR_COLORS.approval,
+    alpha: 235,
+    label: 'Peter',
+    textMask: centeredMask,
+  });
+  const gdiCenterOff = (Math.floor(center) * size + Math.floor(center)) * 4;
+  assert.ok(gdiComposited[gdiCenterOff + 3] >= 235, 'GDI 掩码合成后中心文字 alpha 应有效且不被清零');
 });
 
 test('createIndicator 生命周期：常显边框、光标跟随、按需审批浮窗、idle-keep 超时与重置', () => {
@@ -381,14 +551,20 @@ test('createIndicator 生命周期：常显边框、光标跟随、按需审批�
   const solidDraws = calls.filter((c) => c.op === 'renderSolidOverlay');
   assert.equal(solidDraws.length, 4);
   assert.deepEqual(solidDraws[0].opts.colorRgb, INDICATOR_COLORS.acting);
+  const screen1080 = { x: 0, y: 0, width: 1920, height: 1080 };
+  const expectedRingAt = (x, y) => computeCursorRingRect({ x, y }, { screenRect: screen1080 });
+
   const ringDraws = calls.filter((c) => c.op === 'renderRingOverlay');
   assert.equal(ringDraws.length, 1);
   assert.deepEqual(ringDraws[0].opts.colorRgb, INDICATOR_COLORS.acting);
-  assert.equal(ringDraws[0].opts.x, 500 - 22);
-  assert.equal(ringDraws[0].opts.y, 300 - 22);
+  assert.equal(ringDraws[0].opts.label, 'Peter');
+  assert.equal(ringDraws[0].opts.radius, DEFAULT_RING_RADIUS_PX);
+  const initExpected = expectedRingAt(500, 300);
+  assert.equal(ringDraws[0].opts.x, initExpected.x);
+  assert.equal(ringDraws[0].opts.y, initExpected.y);
   assert.equal(calls.filter((c) => c.op === 'renderBannerOverlay').length, 0);
 
-  // 3. 光标未动时 pollCursorNow 不触发重绘也不触发移动；光标移动后仅走轻量 moveOverlayWindow
+  // 3. 光标未动时 pollCursorNow 不触发重绘也不触发移动；光标移动后仅走轻量 moveOverlayWindow（含右侧偏移与右边缘翻转）
   const movesBefore = calls.filter((c) => c.op === 'moveOverlayWindow').length;
   indicator.pollCursorNow();
   assert.equal(calls.filter((c) => c.op === 'moveOverlayWindow').length, movesBefore);
@@ -396,9 +572,22 @@ test('createIndicator 生命周期：常显边框、光标跟随、按需审批�
 
   setCursorPos(640, 420);
   indicator.pollCursorNow();
-  const moveCalls = calls.filter((c) => c.op === 'moveOverlayWindow');
+  let moveCalls = calls.filter((c) => c.op === 'moveOverlayWindow');
   assert.equal(moveCalls.length, 1);
-  assert.deepEqual(moveCalls[0].opts, { x: 640 - 22, y: 420 - 22 });
+  const movedRight = expectedRingAt(640, 420);
+  assert.equal(movedRight.side, 'right');
+  assert.deepEqual(moveCalls[0].opts, { x: movedRight.x, y: movedRight.y });
+  assert.equal(calls.filter((c) => c.op === 'renderRingOverlay').length, 1);
+
+  // 光标贴近 1920 屏幕右边缘时，轻量 moveOverlayWindow 自动翻到光标左侧避免出屏
+  setCursorPos(1890, 420);
+  indicator.pollCursorNow();
+  moveCalls = calls.filter((c) => c.op === 'moveOverlayWindow');
+  assert.equal(moveCalls.length, 2);
+  const movedFlip = expectedRingAt(1890, 420);
+  assert.equal(movedFlip.side, 'left');
+  assert.deepEqual(moveCalls[1].opts, { x: movedFlip.x, y: movedFlip.y });
+  assert.ok(movedFlip.x + movedFlip.width <= 1920);
   assert.equal(calls.filter((c) => c.op === 'renderRingOverlay').length, 1);
 
   // 4. acting -> idle 自动转入 idle-keep（浅蓝/灰蓝边框与圆环），托盘保持空闲绿，启动 30s 倒计时
@@ -418,7 +607,7 @@ test('createIndicator 生命周期：常显边框、光标跟随、按需审批�
   // idle-keep 期间光标继续跟随
   setCursorPos(700, 460);
   indicator.pollCursorNow();
-  assert.equal(calls.filter((c) => c.op === 'moveOverlayWindow').length, 2);
+  assert.equal(calls.filter((c) => c.op === 'moveOverlayWindow').length, 3);
 
   // 5. idle-keep 期间来新动作：清除旧计时器，切回蓝色执行态；完成后重新计时
   indicator.setState('acting', '第二步');
@@ -531,8 +720,10 @@ test('光标圆环：无 moveOverlayWindow 回退重绘、screenInfo 失败独�
   ind1.pollCursorNow();
   const ringDraws = stub1.calls.filter((c) => c.op === 'renderRingOverlay');
   assert.equal(ringDraws.length, 2);
-  assert.equal(ringDraws[1].opts.x, 220 - 22);
-  assert.equal(ringDraws[1].opts.y, 330 - 22);
+  const expectedNoBounds = computeCursorRingRect({ x: 220, y: 330 });
+  assert.equal(ringDraws[1].opts.x, expectedNoBounds.x);
+  assert.equal(ringDraws[1].opts.y, expectedNoBounds.y);
+  assert.equal(ringDraws[1].opts.label, 'Peter');
   assert.ok(warns1.some((m) => m.includes('getPrimaryScreenInfo')));
   ind1.dispose();
 
@@ -559,7 +750,11 @@ test('光标圆环：无 moveOverlayWindow 回退重绘、screenInfo 失败独�
     await new Promise((r) => setTimeout(r, 60));
     const moved = stub2.calls.filter((c) => c.op === 'moveOverlayWindow');
     assert.ok(moved.length >= 1, '定时轮询应捕获光标移动并调用 moveOverlayWindow');
-    assert.deepEqual(moved[moved.length - 1].opts, { x: 320 - 22, y: 240 - 22 });
+    const expectedPolled = computeCursorRingRect(
+      { x: 320, y: 240 },
+      { screenRect: { x: 0, y: 0, width: 1920, height: 1080 } }
+    );
+    assert.deepEqual(moved[moved.length - 1].opts, { x: expectedPolled.x, y: expectedPolled.y });
 
     // 触发连续轮询错误：日志只记 1 次不刷屏
     failCursor = true;

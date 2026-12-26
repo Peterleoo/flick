@@ -104,15 +104,18 @@ const IDI_APPLICATION = 32512;
 const PM_REMOVE = 0x0001;
 const TRANSPARENT = 1;
 const DT_LEFT = 0x00000000;
+const DT_CENTER = 0x00000001;
 const DT_VCENTER = 0x00000004;
 const DT_SINGLELINE = 0x00000020;
 const DT_CALCRECT = 0x00000400;
 const DT_NOPREFIX = 0x00000800;
 const DT_END_ELLIPSIS = 0x00008000;
 const FW_SEMIBOLD = 600;
+const FW_BOLD = 700;
 const DEFAULT_CHARSET = 1;
 const OUT_DEFAULT_PRECIS = 0;
 const CLIP_DEFAULT_PRECIS = 0;
+const ANTIALIASED_QUALITY = 4;
 const CLEARTYPE_QUALITY = 5;
 const DEFAULT_PITCH = 0;
 const FF_SWISS = 0x20;
@@ -535,42 +538,464 @@ function createTrayColorIcon(api, colorRgb) {
   return { hIcon: fallback, owned: false };
 }
 
+// 5x7 基础位图字形表（仅作为非 Win32 单测或 GDI 字体创建失败时的保底文字栅格化）
+const FALLBACK_GLYPHS_5X7 = Object.freeze({
+  ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+  '-': [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+  '_': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+  '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+  '0': [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  '1': [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  '2': [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+  '3': [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
+  '4': [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  '5': [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  '6': [0x0e, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x0e],
+  '7': [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  '8': [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  '9': [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x1c],
+  A: [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+  B: [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+  C: [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+  D: [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
+  E: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+  F: [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+  G: [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+  H: [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+  I: [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  J: [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
+  K: [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+  L: [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+  M: [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+  N: [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+  O: [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+  P: [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+  Q: [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+  R: [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+  S: [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+  T: [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+  U: [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+  V: [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+  W: [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+  X: [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+  Y: [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+  Z: [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+  a: [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
+  b: [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e],
+  c: [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
+  d: [0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f],
+  e: [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
+  f: [0x06, 0x08, 0x1e, 0x08, 0x08, 0x08, 0x08],
+  g: [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+  h: [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11],
+  i: [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
+  j: [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
+  k: [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+  l: [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  m: [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15],
+  n: [0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x11],
+  o: [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
+  p: [0x00, 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10],
+  q: [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x01],
+  r: [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+  s: [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+  t: [0x04, 0x04, 0x1f, 0x04, 0x04, 0x05, 0x02],
+  u: [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
+  v: [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
+  w: [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
+  x: [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
+  y: [0x00, 0x11, 0x11, 0x0f, 0x01, 0x11, 0x0e],
+  z: [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
+});
+
 /**
- * 纯函数：生成透明底抗锯齿彩色圆环的 32bpp 预乘 Alpha BGRA 像素缓冲区（供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
+ * 纯函数：从黑底白字的 32bpp BGRA 缓冲区提取 0..255 抗锯齿灰度 alpha 掩码。
+ */
+export function extractTextMaskFromBGRA(bgra, width, height) {
+  const w = Math.max(0, Math.floor(width));
+  const h = Math.max(0, Math.floor(height));
+  const mask = new Uint8Array(w * h);
+  if (!bgra || bgra.length < w * h * 4) return mask;
+  for (let i = 0; i < w * h; i++) {
+    const off = i * 4;
+    const b = bgra[off];
+    const g = bgra[off + 1];
+    const r = bgra[off + 2];
+    mask[i] = Math.max(b, g, r);
+  }
+  return mask;
+}
+
+/**
+ * 纯函数：按非零墨迹包围盒将文字掩码光学居中到画布中心，避免字体上下留白导致视觉偏移。
+ * 若掩码全空返回 null。
+ */
+export function recenterTextMask(mask, width, height) {
+  const w = Math.max(0, Math.floor(width));
+  const h = Math.max(0, Math.floor(height));
+  if (!mask || mask.length < w * h || w === 0 || h === 0) return null;
+
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    for (let x = 0; x < w; x++) {
+      if (mask[rowOff + x] > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) return null;
+
+  const inkCenterX = (minX + maxX + 1) / 2;
+  const inkCenterY = (minY + maxY + 1) / 2;
+  const shiftX = Math.round(w / 2 - inkCenterX);
+  const shiftY = Math.round(h / 2 - inkCenterY);
+  if (shiftX === 0 && shiftY === 0) return mask;
+
+  const out = new Uint8Array(w * h);
+  for (let y = minY; y <= maxY; y++) {
+    const ny = y + shiftY;
+    if (ny < 0 || ny >= h) continue;
+    for (let x = minX; x <= maxX; x++) {
+      const nx = x + shiftX;
+      if (nx < 0 || nx >= w) continue;
+      out[ny * w + nx] = mask[y * w + x];
+    }
+  }
+  return out;
+}
+
+/**
+ * 纯函数：使用 4x4 超采样内置 5x7 字形表生成居中的文字抗锯齿灰度掩码（0..255）。
+ */
+function rasterizeFallbackTextMask(text, size, innerDiameter) {
+  const clean = typeof text === 'string' ? text.trim() : '';
+  if (!clean || size < 8) return null;
+  const chars = Array.from(clean);
+  const glyphW = 5;
+  const glyphH = 7;
+  const gapCols = 1;
+  const totalCols = chars.length * glyphW + Math.max(0, chars.length - 1) * gapCols;
+  if (totalCols <= 0) return null;
+
+  const safeInner = Math.max(8, Number(innerDiameter) || size * 0.75);
+  const scale = Math.min((safeInner * 0.72) / totalCols, (safeInner * 0.30) / glyphH);
+  if (!(scale > 0)) return null;
+
+  const drawW = totalCols * scale;
+  const drawH = glyphH * scale;
+  const originX = (size - drawW) / 2;
+  const originY = (size - drawH) / 2;
+
+  const glyphs = chars.map(
+    (ch) =>
+      FALLBACK_GLYPHS_5X7[ch] ??
+      FALLBACK_GLYPHS_5X7[ch.toUpperCase()] ??
+      FALLBACK_GLYPHS_5X7['-']
+  );
+
+  const mask = new Uint8Array(size * size);
+  const sub = 4;
+  const invSub2 = 1 / (sub * sub);
+  const xStart = Math.max(0, Math.floor(originX) - 1);
+  const xEnd = Math.min(size - 1, Math.ceil(originX + drawW) + 1);
+  const yStart = Math.max(0, Math.floor(originY) - 1);
+  const yEnd = Math.min(size - 1, Math.ceil(originY + drawH) + 1);
+
+  for (let y = yStart; y <= yEnd; y++) {
+    for (let x = xStart; x <= xEnd; x++) {
+      let hits = 0;
+      for (let sy = 0; sy < sub; sy++) {
+        const gy = (y + (sy + 0.5) / sub - originY) / scale;
+        const row = Math.floor(gy);
+        if (row < 0 || row >= glyphH) continue;
+        for (let sx = 0; sx < sub; sx++) {
+          const gx = (x + (sx + 0.5) / sub - originX) / scale;
+          const col = Math.floor(gx);
+          if (col < 0 || col >= totalCols) continue;
+          const stride = glyphW + gapCols;
+          const charIdx = Math.floor(col / stride);
+          const localCol = col - charIdx * stride;
+          if (localCol >= glyphW || charIdx >= glyphs.length) continue;
+          const rowBits = glyphs[charIdx][row];
+          if ((rowBits & (1 << (glyphW - 1 - localCol))) !== 0) {
+            hits++;
+          }
+        }
+      }
+      if (hits > 0) {
+        mask[y * size + x] = Math.round(hits * invSub2 * 255);
+      }
+    }
+  }
+  return recenterTextMask(mask, size, size);
+}
+
+/**
+ * Windows GDI 文字掩码栅格化：使用 Microsoft YaHei UI（回退 Segoe UI）+ ANTIALIASED_QUALITY
+ * 在黑底临时位图上绘制白字并提取精确抗锯齿灰度掩码，规避 GDI 直接写 32bpp 分层窗时清零 alpha 通道的问题。
+ */
+function rasterizeTextMaskGDI(api, screenDC, { size, text, innerDiameter }) {
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  if (!cleanText || size < 8) return null;
+
+  let textDC = 0;
+  let hBitmap = 0;
+  let oldBmp = 0;
+  let hFont = 0;
+  let oldFont = 0;
+  let blackBrush = 0;
+
+  const createRingFont = (fontPx) => {
+    const families = ['Microsoft YaHei UI', 'Segoe UI'];
+    for (const family of families) {
+      const f = Number(
+        api.gdi32.CreateFontW(
+          -fontPx,
+          0,
+          0,
+          0,
+          FW_BOLD,
+          0,
+          0,
+          0,
+          DEFAULT_CHARSET,
+          OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS,
+          ANTIALIASED_QUALITY,
+          DEFAULT_PITCH | FF_SWISS,
+          family
+        )
+      );
+      if (f) return f;
+    }
+    return 0;
+  };
+
+  try {
+    textDC = api.gdi32.CreateCompatibleDC(screenDC);
+    if (!textDC) return null;
+    hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, size, size);
+    if (!hBitmap) return null;
+    oldBmp = api.gdi32.SelectObject(textDC, hBitmap);
+
+    blackBrush = api.gdi32.CreateSolidBrush(0x00000000);
+    if (!blackBrush) return null;
+    api.user32.FillRect(textDC, { left: 0, top: 0, right: size, bottom: size }, blackBrush);
+
+    const safeInner = Math.max(8, Number(innerDiameter) || size * 0.8);
+    let fontPx = Math.max(10, Math.min(24, Math.round(safeInner * 0.30)));
+    hFont = createRingFont(fontPx);
+    if (!hFont) return null;
+    oldFont = api.gdi32.SelectObject(textDC, hFont);
+
+    const maxTextW = Math.max(8, Math.floor(safeInner * 0.82));
+    const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
+    api.user32.DrawTextW(
+      textDC,
+      cleanText,
+      -1,
+      measureRect,
+      DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
+    );
+    const measuredW = measureRect.right - measureRect.left;
+    if (measuredW > maxTextW && measuredW > 0) {
+      const scaledPx = Math.max(9, Math.floor((fontPx * maxTextW) / measuredW));
+      if (scaledPx < fontPx) {
+        const smallerFont = createRingFont(scaledPx);
+        if (smallerFont) {
+          api.gdi32.SelectObject(textDC, smallerFont);
+          api.gdi32.DeleteObject(hFont);
+          hFont = smallerFont;
+          fontPx = scaledPx;
+        }
+      }
+    }
+
+    api.gdi32.SetBkMode(textDC, TRANSPARENT);
+    api.gdi32.SetTextColor(textDC, rgbToColorRef([255, 255, 255]));
+    api.user32.DrawTextW(
+      textDC,
+      cleanText,
+      -1,
+      { left: 0, top: 0, right: size, bottom: size },
+      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+    );
+
+    if (oldFont) {
+      api.gdi32.SelectObject(textDC, oldFont);
+      oldFont = 0;
+    }
+    if (oldBmp) {
+      api.gdi32.SelectObject(textDC, oldBmp);
+      oldBmp = 0;
+    }
+
+    const bmiHeader = {
+      biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+      biWidth: size,
+      biHeight: -size,
+      biPlanes: 1,
+      biBitCount: 32,
+      biCompression: BI_RGB,
+      biSizeImage: size * size * 4,
+      biXPelsPerMeter: 0,
+      biYPelsPerMeter: 0,
+      biClrUsed: 0,
+      biClrImportant: 0,
+    };
+    const rawBgra = Buffer.alloc(size * size * 4);
+    const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, size, rawBgra, bmiHeader, DIB_RGB_COLORS);
+    if (lines === 0) return null;
+
+    const rawMask = extractTextMaskFromBGRA(rawBgra, size, size);
+    return recenterTextMask(rawMask, size, size);
+  } finally {
+    if (blackBrush) api.gdi32.DeleteObject(blackBrush);
+    if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
+    if (hFont) api.gdi32.DeleteObject(hFont);
+    if (oldBmp && textDC) api.gdi32.SelectObject(textDC, oldBmp);
+    if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+    if (textDC) api.gdi32.DeleteDC(textDC);
+  }
+}
+
+/**
+ * 纯函数：生成透明底抗锯齿彩色圆环 + 环内居中文字（带白色描边防背景干扰）的 32bpp 预乘 Alpha BGRA 像素缓冲区
+ * （供 UpdateLayeredWindow + AC_SRC_ALPHA 使用）。
  */
 export function buildRingPixelsBGRA({
   size,
-  radius = 20,
+  radius = 34,
   thickness = 4,
   colorRgb = [37, 99, 235],
-  alpha = 230,
+  alpha = 235,
+  label = 'Peter',
+  textMask = null,
+  outlineColorRgb = [255, 255, 255],
 } = {}) {
-  const rPx = Math.max(2, Number(radius) || 20);
+  const rPx = Math.max(2, Number(radius) || 34);
   const thick = Math.max(1, Math.min(rPx, Number(thickness) || 4));
   const dim = Math.max(4, Math.floor(size ?? (Math.ceil(rPx) + 2) * 2));
   const [r = 37, g = 99, b = 235] = Array.isArray(colorRgb) ? colorRgb : [37, 99, 235];
+  const [or = 255, og = 255, ob = 255] = Array.isArray(outlineColorRgb)
+    ? outlineColorRgb
+    : [255, 255, 255];
   const baseAlpha = Math.max(0, Math.min(255, Math.round(alpha)));
 
   const buf = Buffer.alloc(dim * dim * 4);
   const center = dim / 2;
   const outerR = rPx;
   const innerR = Math.max(0.5, outerR - thick);
+  const innerDiameter = innerR * 2;
+
+  const cleanLabel = typeof label === 'string' ? label.trim() : '';
+  const effectiveMask =
+    textMask && textMask.length >= dim * dim
+      ? textMask
+      : cleanLabel
+        ? rasterizeFallbackTextMask(cleanLabel, dim, innerDiameter)
+        : null;
+
+  // 预计算白色描边核偏移（约 1.5px 抗锯齿描边，保证浅色/深色桌面上文字都清晰可读）
+  const outlineOffsets = [];
+  if (effectiveMask) {
+    for (let oy = -2; oy <= 2; oy++) {
+      for (let ox = -2; ox <= 2; ox++) {
+        const d = Math.hypot(ox, oy);
+        if (d > 1.75) continue;
+        const w = d <= 1.0 ? 1 : Math.max(0, (1.75 - d) / 0.75);
+        outlineOffsets.push({ ox, oy, w });
+      }
+    }
+  }
+
+  const cr = (r & 0xff) / 255;
+  const cg = (g & 0xff) / 255;
+  const cb = (b & 0xff) / 255;
+  const ocr = (or & 0xff) / 255;
+  const ocg = (og & 0xff) / 255;
+  const ocb = (ob & 0xff) / 255;
+  const baseA = baseAlpha / 255;
+  const outlineBaseA = Math.min(1, baseA * 0.96);
 
   for (let y = 0; y < dim; y++) {
     const dy = y + 0.5 - center;
     for (let x = 0; x < dim; x++) {
       const dx = x + 0.5 - center;
       const dist = Math.hypot(dx, dy);
+
+      // 1. 抗锯齿圆环覆盖度
       const outerCov = Math.max(0, Math.min(1, outerR + 0.5 - dist));
       const innerCov = Math.max(0, Math.min(1, dist - (innerR - 0.5)));
-      const cov = outerCov * innerCov;
-      if (cov <= 0) continue;
-      const a = Math.round(cov * baseAlpha);
+      const ringCov = outerCov * innerCov;
+
+      // 2. 环内文字与白色描边覆盖度（限制在圆环内部，不溢出环外）
+      let textCov = 0;
+      let outlineCov = 0;
+      if (effectiveMask && dist <= innerR + 0.25) {
+        const idx = y * dim + x;
+        textCov = effectiveMask[idx] / 255;
+        for (let k = 0; k < outlineOffsets.length; k++) {
+          const { ox, oy, w } = outlineOffsets[k];
+          const nx = x + ox;
+          const ny = y + oy;
+          if (nx < 0 || nx >= dim || ny < 0 || ny >= dim) continue;
+          const cov = (effectiveMask[ny * dim + nx] / 255) * w;
+          if (cov > outlineCov) outlineCov = cov;
+        }
+        // 在接近圆环内沿时柔和裁切，避免描边侵入环外
+        const clipCov = Math.max(0, Math.min(1, innerR + 0.25 - dist));
+        textCov *= clipCov;
+        outlineCov *= clipCov;
+      }
+
+      if (ringCov <= 0 && outlineCov <= 0 && textCov <= 0) continue;
+
+      // Porter-Duff source-over 预乘合成：圆环 -> 白色文字描边 -> 状态色文字
+      let dstR = 0;
+      let dstG = 0;
+      let dstB = 0;
+      let dstA = 0;
+
+      if (ringCov > 0) {
+        const sa = ringCov * baseA;
+        dstR = cr * sa;
+        dstG = cg * sa;
+        dstB = cb * sa;
+        dstA = sa;
+      }
+
+      if (outlineCov > 0) {
+        const sa = outlineCov * outlineBaseA;
+        const inv = 1 - sa;
+        dstR = ocr * sa + dstR * inv;
+        dstG = ocg * sa + dstG * inv;
+        dstB = ocb * sa + dstB * inv;
+        dstA = sa + dstA * inv;
+      }
+
+      if (textCov > 0) {
+        const sa = textCov * baseA;
+        const inv = 1 - sa;
+        dstR = cr * sa + dstR * inv;
+        dstG = cg * sa + dstG * inv;
+        dstB = cb * sa + dstB * inv;
+        dstA = sa + dstA * inv;
+      }
+
+      const a = Math.max(0, Math.min(255, Math.round(dstA * 255)));
       if (a <= 0) continue;
       const off = (y * dim + x) * 4;
-      buf[off] = Math.round(((b & 0xff) * a) / 255);
-      buf[off + 1] = Math.round(((g & 0xff) * a) / 255);
-      buf[off + 2] = Math.round(((r & 0xff) * a) / 255);
+      buf[off] = Math.min(a, Math.max(0, Math.round(dstB * 255)));
+      buf[off + 1] = Math.min(a, Math.max(0, Math.round(dstG * 255)));
+      buf[off + 2] = Math.min(a, Math.max(0, Math.round(dstR * 255)));
       buf[off + 3] = a;
     }
   }
@@ -1069,7 +1494,7 @@ export function createNative() {
     },
 
     /**
-     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底彩色光标圆环 overlay（不抢焦点、不改系统光标）。
+     * 使用 UpdateLayeredWindow + AC_SRC_ALPHA 绘制透明底彩色光标圆环与环内文字（默认「Peter」），不抢焦点、不改系统光标。
      */
     renderRingOverlay(
       hwnd,
@@ -1078,10 +1503,11 @@ export function createNative() {
         y = 0,
         width,
         height,
-        radius = 20,
+        radius = 34,
         thickness = 4,
+        label = 'Peter',
         colorRgb = [37, 99, 235],
-        alpha = 230,
+        alpha = 235,
       } = {}
     ) {
       const api = getApi();
@@ -1095,14 +1521,7 @@ export function createNative() {
       const size = Math.max(4, rawSize);
       const w = size;
       const h = size;
-
-      const pixels = buildRingPixelsBGRA({
-        size,
-        radius,
-        thickness,
-        colorRgb,
-        alpha,
-      });
+      const innerDiameter = Math.max(4, (Math.max(2, Number(radius) || 34) - Math.max(1, Number(thickness) || 4)) * 2);
 
       const screenDC = api.user32.GetDC(0);
       if (!screenDC) throw new Error('GetDC(0) 失败');
@@ -1110,6 +1529,24 @@ export function createNative() {
       let hBitmap = 0;
       let oldBmp = 0;
       try {
+        const textMask = label
+          ? rasterizeTextMaskGDI(api, screenDC, {
+              size,
+              text: label,
+              innerDiameter,
+            })
+          : null;
+
+        const pixels = buildRingPixelsBGRA({
+          size,
+          radius,
+          thickness,
+          colorRgb,
+          alpha,
+          label,
+          textMask,
+        });
+
         memDC = api.gdi32.CreateCompatibleDC(screenDC);
         if (!memDC) throw new Error('CreateCompatibleDC 失败');
 

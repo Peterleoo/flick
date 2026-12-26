@@ -18,9 +18,11 @@ export const OVERLAY_EX_STYLE =
   WS_EX.LAYERED | WS_EX.TRANSPARENT | WS_EX.TOPMOST | WS_EX.TOOLWINDOW | WS_EX.NOACTIVATE;
 
 export const DEFAULT_BORDER_THICKNESS_PX = 4;
-export const DEFAULT_RING_RADIUS_PX = 20;
+export const DEFAULT_RING_RADIUS_PX = 34; // 直径 68px（64-76px 区间，容纳环内居中「Peter」字样）
 export const DEFAULT_RING_THICKNESS_PX = 4;
 export const DEFAULT_RING_PADDING_PX = 2;
+export const DEFAULT_RING_OFFSET_GAP_PX = 14; // 圆环中心相对光标水平偏移 = 环半径 + 14px，与光标不重叠
+export const DEFAULT_RING_LABEL = 'Peter';
 export const DEFAULT_INDICATOR_IDLE_TIMEOUT_MS = 30000;
 export const DEFAULT_CURSOR_POLL_INTERVAL_MS = 40;
 export const DEFAULT_MAX_GOAL_LENGTH = 48;
@@ -108,6 +110,8 @@ export function computeIndicatorView(
     borderThickness = DEFAULT_BORDER_THICKNESS_PX,
     ringRadius = DEFAULT_RING_RADIUS_PX,
     ringThickness = DEFAULT_RING_THICKNESS_PX,
+    ringOffsetGap = DEFAULT_RING_OFFSET_GAP_PX,
+    ringLabel = DEFAULT_RING_LABEL,
   } = {}
 ) {
   if (!INDICATOR_STATE_SET.has(state)) {
@@ -142,6 +146,8 @@ export function computeIndicatorView(
       visible: showSessionOverlay,
       radiusPx: ringRadius,
       thicknessPx: ringThickness,
+      offsetGapPx: ringOffsetGap,
+      label: typeof ringLabel === 'string' ? ringLabel : DEFAULT_RING_LABEL,
       colorRgb: overlayColor,
       alpha: ringAlpha,
       exStyle: OVERLAY_EX_STYLE,
@@ -178,24 +184,65 @@ export function computeBorderRects(screenRect, thickness = DEFAULT_BORDER_THICKN
 }
 
 /**
- * 纯函数：根据光标物理坐标计算居中圆环 overlay 窗口矩形（支持负坐标多屏）。
+ * 纯函数：根据光标物理坐标计算圆环 overlay 窗口矩形。
+ * - 默认位于光标右方：圆环中心 X = cursorX + radius + offsetGap（默认半径 + 14px），与光标不重叠
+ * - 当提供 screenRect 且右侧摆放会超出屏幕右边缘时，自动翻到光标左侧（中心 X = cursorX - radius - offsetGap）
+ * - 支持负坐标多屏；提供 screenRect 时也会钳制垂直/极端边界避免出屏
  */
 export function computeCursorRingRect(
   cursorPos,
-  { radius = DEFAULT_RING_RADIUS_PX, padding = DEFAULT_RING_PADDING_PX } = {}
+  {
+    radius = DEFAULT_RING_RADIUS_PX,
+    padding = DEFAULT_RING_PADDING_PX,
+    offsetGap = DEFAULT_RING_OFFSET_GAP_PX,
+    screenRect = null,
+  } = {}
 ) {
   const cx = Number.isFinite(cursorPos?.x) ? cursorPos.x : 0;
   const cy = Number.isFinite(cursorPos?.y) ? cursorPos.y : 0;
   const r = Math.max(2, Math.ceil(Number(radius) || DEFAULT_RING_RADIUS_PX));
   const pad = Math.max(0, Math.ceil(Number(padding) || 0));
+  const gap = Number.isFinite(offsetGap)
+    ? Math.max(0, Number(offsetGap))
+    : DEFAULT_RING_OFFSET_GAP_PX;
   const size = (r + pad) * 2;
   const half = size / 2;
+  const centerOffset = r + gap;
+
+  const hasScreenBounds =
+    Boolean(screenRect) &&
+    Number.isFinite(screenRect.width) &&
+    screenRect.width > 0 &&
+    Number.isFinite(screenRect.height) &&
+    screenRect.height > 0;
+
+  let side = 'right';
+  let x = Math.round(cx + centerOffset - half);
+  let y = Math.round(cy - half);
+
+  if (hasScreenBounds) {
+    const screenLeft = Math.floor(Number.isFinite(screenRect.x) ? screenRect.x : 0);
+    const screenTop = Math.floor(Number.isFinite(screenRect.y) ? screenRect.y : 0);
+    const screenRight = screenLeft + Math.floor(screenRect.width);
+    const screenBottom = screenTop + Math.floor(screenRect.height);
+
+    if (x + size > screenRight) {
+      side = 'left';
+      x = Math.round(cx - centerOffset - half);
+    }
+
+    const maxX = Math.max(screenLeft, screenRight - size);
+    const maxY = Math.max(screenTop, screenBottom - size);
+    x = Math.max(screenLeft, Math.min(x, maxX));
+    y = Math.max(screenTop, Math.min(y, maxY));
+  }
 
   return {
-    x: Math.round(cx - half),
-    y: Math.round(cy - half),
+    x,
+    y,
     width: size,
     height: size,
+    side,
   };
 }
 
@@ -234,6 +281,8 @@ export function createIndicator({
   borderThickness = DEFAULT_BORDER_THICKNESS_PX,
   ringRadius = DEFAULT_RING_RADIUS_PX,
   ringThickness = DEFAULT_RING_THICKNESS_PX,
+  ringOffsetGap = DEFAULT_RING_OFFSET_GAP_PX,
+  ringLabel = DEFAULT_RING_LABEL,
   indicatorIdleTimeoutMs = DEFAULT_INDICATOR_IDLE_TIMEOUT_MS,
   cursorPollIntervalMs = DEFAULT_CURSOR_POLL_INTERVAL_MS,
   pumpIntervalMs = 200,
@@ -251,6 +300,8 @@ export function createIndicator({
     borderThickness,
     ringRadius,
     ringThickness,
+    ringOffsetGap,
+    ringLabel,
   };
 
   let currentState = 'idle';
@@ -268,6 +319,7 @@ export function createIndicator({
 
   let lastRingStyleKey = null;
   let lastRingPos = null;
+  let lastRingBounds = null;
   let cursorPollErrLogged = false;
 
   function logWarn(msg) {
@@ -455,8 +507,12 @@ export function createIndicator({
       return;
     }
 
-    const rect = computeCursorRingRect(pos, { radius: view.cursorRing.radiusPx });
-    const styleKey = `${view.state}:${view.cursorRing.colorRgb.join(',')}:${view.cursorRing.alpha}:${view.cursorRing.radiusPx}:${view.cursorRing.thicknessPx}:${rect.width}`;
+    const rect = computeCursorRingRect(pos, {
+      radius: view.cursorRing.radiusPx,
+      offsetGap: view.cursorRing.offsetGapPx,
+      screenRect: lastRingBounds,
+    });
+    const styleKey = `${view.state}:${view.cursorRing.colorRgb.join(',')}:${view.cursorRing.alpha}:${view.cursorRing.radiusPx}:${view.cursorRing.thicknessPx}:${view.cursorRing.label}:${rect.width}`;
 
     if (
       !forceRedraw &&
@@ -486,6 +542,7 @@ export function createIndicator({
             height: rect.height,
             radius: view.cursorRing.radiusPx,
             thickness: view.cursorRing.thicknessPx,
+            label: view.cursorRing.label,
             colorRgb: view.cursorRing.colorRgb,
             alpha: view.cursorRing.alpha,
           }),
@@ -527,6 +584,16 @@ export function createIndicator({
       typeof native.getPrimaryScreenInfo === 'function'
         ? safeCall('getPrimaryScreenInfo', () => native.getPrimaryScreenInfo())
         : null;
+    const virtualScreen =
+      typeof native.getVirtualScreenRect === 'function'
+        ? safeCall('getVirtualScreenRect', () => native.getVirtualScreenRect())
+        : null;
+    lastRingBounds =
+      virtualScreen && virtualScreen.width > 0 && virtualScreen.height > 0
+        ? virtualScreen
+        : screenInfo && screenInfo.width > 0 && screenInfo.height > 0
+          ? screenInfo
+          : null;
 
     if (screenInfo && screenInfo.width > 0 && screenInfo.height > 0) {
       const rects = computeBorderRects(screenInfo, view.border.thicknessPx);
@@ -658,6 +725,7 @@ export function createIndicator({
       stopPump();
       lastRingStyleKey = null;
       lastRingPos = null;
+      lastRingBounds = null;
 
       if (native && typeof native.destroyOverlayWindow === 'function') {
         if (Array.isArray(borderHwnds)) {

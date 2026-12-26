@@ -32,12 +32,13 @@ agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|
 Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全鼠标穿透、不抢焦点、不进任务栏、不修改系统光标；Win32 绘制异常只记日志不阻塞主流程）：
 
 - **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲绿 / 执行蓝 / 待审批橙 / 急停红）。
-- **屏幕四周常显彩色边框 + 光标跟随彩色圆环**：
+- **屏幕四周常显彩色边框 + 光标右侧「Peter」彩色圆环**：
+  - 圆环不套在光标上：默认直径 68px、环内居中显示带白色抗锯齿描边的 `Peter` 字样（透明底预乘 BGRA，GDI `Microsoft YaHei UI` / `Segoe UI` 抗锯齿渲染，完全鼠标穿透不挡操作）；圆环中心位于光标右方（偏移 = 环半径 + 14px）与光标不重叠，40ms 轮询跟随（仅位置变化时轻量 `SetWindowPos` 移动），贴近屏幕右边缘时自动翻到光标左侧避免出屏；
   - `idle`（空闲）：仅托盘绿点，隐藏边框与圆环；
-  - `acting`（执行中）：蓝框 + 光标蓝环（40ms 轮询跟随，仅位置变化时轻量 `SetWindowPos` 移动），不再显示常驻浮窗；
-  - `idle-keep`（会话空闲保持）：单批动作结束后自动保持浅蓝/灰蓝边框与光标圆环（托盘回空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时自动回 `idle` 隐藏；
-  - `approval`（高风险待审批）：橙框 + 光标橙环 + 右下角审批浮窗（避开任务栏，显示 `待审批: <goal> · 按 Esc 急停`），直至批准或拒绝；
-  - `stopped`（急停）：红框 + 光标红环（无浮窗），保持至 `/v1/resume` 恢复。
+  - `acting`（执行中）：蓝框 + 光标右侧蓝环（内显 `Peter`），不再显示常驻浮窗；
+  - `idle-keep`（会话空闲保持）：单批动作结束后自动保持浅蓝/灰蓝边框与光标右侧圆环（托盘回空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时自动回 `idle` 隐藏；
+  - `approval`（高风险待审批）：橙框 + 光标右侧橙环 + 右下角审批浮窗（避开任务栏，显示 `待审批: <goal> · 按 Esc 急停`），直至批准或拒绝；
+  - `stopped`（急停）：红框 + 光标右侧红环（无浮窗），保持至 `/v1/resume` 恢复。
 - **配置空闲保持时长**：通过环境变量 `DESKTOP_HAND_INDICATOR_IDLE_TIMEOUT_MS` 或启动参数 `--indicator-idle-timeout-ms <ms>` 配置（默认 `30000`，设为 `0` 关闭 `idle-keep` 执行完立即隐藏）。
 
 ## 安全闸
