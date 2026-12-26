@@ -2592,3 +2592,275 @@ test('Esc 急停全清含 persist，急停前有未保存 persist 日志记一�
     fs.rmSync(tmpSavesDir, { recursive: true, force: true });
   }
 });
+
+test('同 id 增量更新 animateMs：内容未变不重播（直接静态显示），新增或内容变化才播', () => {
+  const timers = createFakeTimers();
+  let now = 1_700_000_500_000;
+  const { native, calls } = createDrawNativeStub();
+  const drawManager = createDrawManager({
+    native,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    nowFn: () => now,
+  });
+
+  const pathA = {
+    type: 'path',
+    points: [
+      { x: 100, y: 100 },
+      { x: 240, y: 100 },
+      { x: 380, y: 100 },
+    ],
+    strokeWidth: 6,
+    color: '#2563eb',
+    animateMs: 200,
+  };
+  const pathB = {
+    type: 'path',
+    points: [
+      { x: 100, y: 200 },
+      { x: 240, y: 200 },
+      { x: 380, y: 200 },
+    ],
+    strokeWidth: 6,
+    color: '#ef4444',
+    animateMs: 180,
+  };
+
+  function advanceAnimationToEnd(groupId) {
+    let guard = 0;
+    while (drawManager.getActiveGroups().find((g) => g.id === groupId)?.animating && guard++ < 50) {
+      const nextTask = Array.from(timers.tasks.values()).find(
+        (t) => t.delay <= DRAW_ANIMATE_FRAME_MS + 8
+      );
+      assert.ok(nextTask, '动画进行中应存在动画帧定时器');
+      now += nextTask.delay;
+      timers.fireById(nextTask.id);
+    }
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === groupId)?.animating, false);
+  }
+
+  function pixelAlphaAt(renderCall, screenX, screenY) {
+    const lx = screenX - renderCall.x;
+    const ly = screenY - renderCall.y;
+    if (lx < 0 || ly < 0 || lx >= renderCall.width || ly >= renderCall.height) return 0;
+    return readPixelBGRA(renderCall.pixels, renderCall.width, lx, ly).a;
+  }
+
+  try {
+    // 1. 首次发送 id='board'：正常播放 200ms 动画
+    const r1 = drawManager.draw({
+      id: 'board',
+      ttlMs: 3000,
+      shapes: [pathA],
+    });
+    assert.equal(r1.statusCode, 200);
+    assert.equal(r1.body.animateMs, 200);
+    assert.equal(drawManager.getActiveGroups()[0].animating, true);
+    const firstFrame1 = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+    assert.equal(pixelAlphaAt(firstFrame1, 380, 100), 0, '首次绘制第 0 帧终点尚未长出');
+
+    advanceAnimationToEnd('board');
+    const finalFrame1 = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+    const finalCount1 = countNonEmptyPixels(
+      finalFrame1.pixels,
+      finalFrame1.width,
+      finalFrame1.height
+    ).count;
+    assert.ok(pixelAlphaAt(finalFrame1, 380, 100) > 150, '首次动画完成后终点应完整显示');
+
+    // 2. 同 id 二次发送完全相同图形（含仅改 animateMs 或等价颜色写法）：不重播，直接静态显示
+    now += 500;
+    const rendersBeforeSecond = calls.filter((c) => c.op === 'renderDrawOverlay').length;
+    const r2 = drawManager.draw({
+      id: 'board',
+      ttlMs: 4000,
+      shapes: [{ ...pathA, color: 'blue', animateMs: 500 }],
+    });
+    assert.equal(r2.statusCode, 200);
+    assert.equal(r2.body.animateMs, undefined, '内容未变时不应安排动画时长');
+    assert.equal(r2.body.expiresAt, new Date(now + 4000).toISOString(), '应直接按 ttlMs 计算过期时间');
+    assert.equal(drawManager.getActiveGroups()[0].animating, false, '同 id 内容未变不得进入动画状态');
+    assert.equal(drawManager.getActiveGroups()[0].animateMs, 0);
+    assert.equal(timers.pendingCount(), 1, '应仅有 1 个 TTL 定时器，无动画帧定时器');
+    assert.equal(timers.tasks.values().next().value.delay, 4000);
+
+    const rendersAfterSecond = calls.filter((c) => c.op === 'renderDrawOverlay');
+    assert.equal(rendersAfterSecond.length, rendersBeforeSecond + 1);
+    const staticFrame2 = rendersAfterSecond[rendersAfterSecond.length - 1];
+    assert.ok(pixelAlphaAt(staticFrame2, 380, 100) > 150, '二次发送首帧即应完整静态显示终点');
+    assert.equal(
+      countNonEmptyPixels(staticFrame2.pixels, staticFrame2.width, staticFrame2.height).count,
+      finalCount1,
+      '二次发送直接静态显示的像素数应与首次动画终帧一致'
+    );
+
+    // 3. 同 id 增量追加新图形 + 前置插入静态 rect（重排顺序）：未变的 pathA 直接静态，仅新增 pathB 播动画，且组动画时长仅取 pathB 的 180ms
+    now += 300;
+    const renderStart3 = calls.filter((c) => c.op === 'renderDrawOverlay').length;
+    const r3 = drawManager.draw({
+      id: 'board',
+      ttlMs: 3000,
+      shapes: [
+        { type: 'rect', x: 40, y: 40, width: 30, height: 30 },
+        { ...pathA, animateMs: 1000 }, // 内容未变，即使 animateMs=1000 也不应重播或拖长组动画
+        pathB,
+      ],
+    });
+    assert.equal(r3.statusCode, 200);
+    assert.equal(r3.body.animateMs, 180, '组有效动画时长应只取实际播动画的 pathB（180ms）');
+    assert.equal(r3.body.expiresAt, new Date(now + 180 + 3000).toISOString());
+    assert.equal(drawManager.getActiveGroups()[0].animating, true);
+
+    const incFrame0 = calls.filter((c) => c.op === 'renderDrawOverlay')[renderStart3];
+    assert.ok(
+      pixelAlphaAt(incFrame0, 380, 100) > 150,
+      '增量更新第 0 帧中内容未变的 pathA 必须直接静态完整显示'
+    );
+    assert.equal(
+      pixelAlphaAt(incFrame0, 380, 200),
+      0,
+      '增量更新第 0 帧中新增的 pathB 终点尚未长出'
+    );
+
+    advanceAnimationToEnd('board');
+    const incFrames = calls.filter((c) => c.op === 'renderDrawOverlay').slice(renderStart3);
+    assert.ok(incFrames.length >= 5, `新增 pathB(180ms) 应渲染多帧动画（实际 ${incFrames.length}）`);
+    for (let i = 0; i < incFrames.length; i++) {
+      assert.ok(
+        pixelAlphaAt(incFrames[i], 380, 100) > 150,
+        `第 ${i} 帧中未变的 pathA 应持续静态完整显示不闪烁重播`
+      );
+      if (i > 0) {
+        const prevPx = countNonEmptyPixels(
+          incFrames[i - 1].pixels,
+          incFrames[i - 1].width,
+          incFrames[i - 1].height
+        ).count;
+        const currPx = countNonEmptyPixels(
+          incFrames[i].pixels,
+          incFrames[i].width,
+          incFrames[i].height
+        ).count;
+        assert.ok(currPx > prevPx, `第 ${i} 帧总像素应随 pathB 生长严格递增 (${currPx} vs ${prevPx})`);
+      }
+    }
+    assert.ok(
+      pixelAlphaAt(incFrames[incFrames.length - 1], 380, 200) > 150,
+      '增量更新动画完成后新增 pathB 终点应完整显示'
+    );
+
+    // 4. 内容变化（改点坐标 / 改颜色 / 改线宽 / 改 smooth）：变化图形重播，未变图形保持静态
+    const changeCases = [
+      {
+        label: '修改 points 坐标',
+        mutatedB: {
+          ...pathB,
+          points: [
+            { x: 100, y: 200 },
+            { x: 240, y: 215 },
+            { x: 380, y: 200 },
+          ],
+        },
+      },
+      {
+        label: '修改 color 颜色',
+        mutatedB: { ...pathB, color: '#22c55e' },
+      },
+      {
+        label: '修改 strokeWidth 粗细',
+        mutatedB: { ...pathB, strokeWidth: 10 },
+      },
+      {
+        label: '修改 smooth 平滑开关',
+        mutatedB: { ...pathB, smooth: false },
+      },
+    ];
+
+    for (const tc of changeCases) {
+      now += 200;
+      const startIdx = calls.filter((c) => c.op === 'renderDrawOverlay').length;
+      const rc = drawManager.draw({
+        id: 'board',
+        ttlMs: 3000,
+        shapes: [pathA, tc.mutatedB],
+      });
+      assert.equal(rc.statusCode, 200);
+      assert.equal(rc.body.animateMs, 180, `${tc.label} 后应重新播放动画`);
+      assert.equal(drawManager.getActiveGroups()[0].animating, true, `${tc.label} 应进入动画态`);
+
+      const frame0 = calls.filter((c) => c.op === 'renderDrawOverlay')[startIdx];
+      assert.ok(pixelAlphaAt(frame0, 380, 100) > 150, `${tc.label} 时未变的 pathA 仍应静态完整显示`);
+      assert.equal(pixelAlphaAt(frame0, 380, 200), 0, `${tc.label} 时变化的 pathB 第 0 帧应重播`);
+
+      advanceAnimationToEnd('board');
+      const finalF = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.ok(pixelAlphaAt(finalF, 380, 200) > 150, `${tc.label} 播完后终点应完整显示`);
+    }
+
+    // 5. 动画进行中收到同 id 相同内容更新：立即切为静态完整显示且取消旧动画帧定时器
+    now += 200;
+    drawManager.draw({
+      id: 'mid_anim',
+      ttlMs: 3000,
+      shapes: [pathA],
+    });
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'mid_anim').animating, true);
+    const midTask = Array.from(timers.tasks.values()).find((t) => t.delay <= DRAW_ANIMATE_FRAME_MS);
+    assert.ok(midTask);
+    now += midTask.delay;
+    timers.fireById(midTask.id);
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'mid_anim').animating, true);
+
+    const midRes = drawManager.draw({
+      id: 'mid_anim',
+      ttlMs: 3000,
+      shapes: [pathA],
+    });
+    assert.equal(midRes.body.animateMs, undefined);
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'mid_anim').animating, false);
+    assert.equal(
+      Array.from(timers.tasks.values()).some((t) => t.delay <= DRAW_ANIMATE_FRAME_MS + 8),
+      false,
+      '动画中同 id 未变更新后不得残留动画帧定时器'
+    );
+
+    // 6. 重复同内容图形（1 条变 2 条）：旧的 1 条不重播，新增的第 2 条播动画；再发 2 条均不重播
+    const dupRes1 = drawManager.draw({
+      id: 'mid_anim',
+      ttlMs: 3000,
+      shapes: [pathA, pathA],
+    });
+    assert.equal(dupRes1.body.animateMs, 200, '新增第 2 条相同图形应播动画');
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'mid_anim').animating, true);
+    advanceAnimationToEnd('mid_anim');
+
+    const dupRes2 = drawManager.draw({
+      id: 'mid_anim',
+      ttlMs: 3000,
+      shapes: [pathA, pathA],
+    });
+    assert.equal(dupRes2.body.animateMs, undefined, '已有 2 条相同图形再次发送均不重播');
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'mid_anim').animating, false);
+
+    // 7. clear 后同 id 重绘或换用不同 id：正常播放动画
+    drawManager.clear({ id: 'board' });
+    const afterClear = drawManager.draw({
+      id: 'board',
+      ttlMs: 3000,
+      shapes: [pathA],
+    });
+    assert.equal(afterClear.body.animateMs, 200, 'clear 后同 id 重绘应正常播动画');
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'board').animating, true);
+
+    const diffId = drawManager.draw({
+      id: 'board_other',
+      ttlMs: 3000,
+      shapes: [pathA],
+    });
+    assert.equal(diffId.body.animateMs, 200, '不同 id 绘制相同图形应正常播动画');
+    assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'board_other').animating, true);
+  } finally {
+    drawManager.dispose();
+  }
+});

@@ -426,6 +426,10 @@ class DesktopHandClient:
         """查询 daemon 状态。"""
         return self._request("GET", "/v1/status")
 
+    def verify_log(self):
+        """校验 daemon 动作日志防篡改哈希链（调用 GET /v1/log/verify）。"""
+        return self._request("GET", "/v1/log/verify")
+
     def observe(self, window=None, region=None, screenshot=False, max_nodes=None):
         """观察指定窗口或前台窗口的控件树（可选截图），原样透传 masked/reason 与 contentTrust/notice 标记字段。
 
@@ -556,6 +560,19 @@ def status(*, base_url=None, token=None, token_file=None, timeout=DEFAULT_TIMEOU
         timeout=timeout,
         controller=controller,
     ).status()
+
+
+def verify_log(
+    *, base_url=None, token=None, token_file=None, timeout=DEFAULT_TIMEOUT, controller=None
+):
+    """校验 daemon 动作日志防篡改哈希链（调用 GET /v1/log/verify）。"""
+    return DesktopHandClient(
+        base_url=base_url,
+        token=token,
+        token_file=token_file,
+        timeout=timeout,
+        controller=controller,
+    ).verify_log()
 
 
 def observe(
@@ -801,6 +818,7 @@ def main(argv=None):
     obs_p.add_argument("--max-nodes", type=int, default=None, help="最大控件节点数")
 
     sub.add_parser("window-list", help="列出桌面窗口")
+    sub.add_parser("verify-log", help="校验动作日志防篡改哈希链")
 
     args = parser.parse_args(argv)
     client = DesktopHandClient(base_url=args.base_url, timeout=args.timeout)
@@ -816,6 +834,8 @@ def main(argv=None):
             )
         elif args.command == "window-list":
             res = client.window("list")
+        elif args.command == "verify-log":
+            res = client.verify_log()
         else:
             parser.error(f"未知命令: {args.command}")
             return 2

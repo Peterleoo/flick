@@ -27,6 +27,20 @@ class _MockDaemonServer:
     def __init__(self, expected_token=EXPECTED_TOKEN):
         self.expected_token = expected_token
         self.requests = []
+        self.verify_log_response = {
+            "ok": True,
+            "valid": True,
+            "logFile": "C:\\flick\\daemon\\actions.jsonl",
+            "total": 5,
+            "hashedEntries": 3,
+            "legacyEntries": 2,
+            "hasLegacy": True,
+            "legacySegments": [{"startLine": 1, "endLine": 2, "count": 2}],
+            "firstTamperedLine": None,
+            "tamperReason": None,
+            "error": None,
+            "headHash": "a" * 64,
+        }
         self.server = None
         self.thread = None
         self.base_url = None
@@ -81,6 +95,10 @@ class _MockDaemonServer:
                             "uptimeSec": 42,
                         },
                     )
+                    return
+
+                if method == "GET" and self.path == "/v1/log/verify":
+                    self._send_json(200, parent.verify_log_response)
                     return
 
                 if method == "POST" and self.path == "/v1/token/rotate":
@@ -1035,6 +1053,50 @@ class DesktopHandClientTests(unittest.TestCase):
             dh.screenshot_to_screen(float("nan"), 20, cases[0][1])
         with self.assertRaises(ValueError):
             dh.screenshot_to_screen(10, 20, {"display": {"screenshot": {"sourceRect": {"x": 0, "y": 0, "width": 100, "height": 100}, "scaleX": 0, "scaleY": 1}}})
+
+    def test_verify_log_api_and_cli(self):
+        """验证 verify_log() 客户端/模块级/CLI 调用 GET /v1/log/verify，覆盖通过与检出篡改。"""
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        res = client.verify_log()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["total"], 5)
+        self.assertEqual(res["legacyEntries"], 2)
+        self.assertEqual(res["legacySegments"], [{"startLine": 1, "endLine": 2, "count": 2}])
+        self.assertIsNone(res["firstTamperedLine"])
+        req = self.mock_srv.requests[-1]
+        self.assertEqual((req["method"], req["path"]), ("GET", "/v1/log/verify"))
+        self.assertEqual(req["authorization"], f"Bearer {EXPECTED_TOKEN}")
+
+        # 模拟篡改检出：HTTP 200 返回 valid=False 与 firstTamperedLine，不抛错
+        self.mock_srv.verify_log_response = {
+            "ok": False,
+            "valid": False,
+            "total": 5,
+            "hashedEntries": 1,
+            "legacyEntries": 2,
+            "hasLegacy": True,
+            "legacySegments": [{"startLine": 1, "endLine": 2, "count": 2}],
+            "firstTamperedLine": 4,
+            "tamperReason": "hash_mismatch",
+            "error": "第 4 行 hash 校验失败（条目内容已被篡改）",
+            "headHash": "b" * 64,
+        }
+        tampered = dh.verify_log(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        self.assertFalse(tampered["ok"])
+        self.assertFalse(tampered["valid"])
+        self.assertEqual(tampered["firstTamperedLine"], 4)
+        self.assertEqual(tampered["tamperReason"], "hash_mismatch")
+
+        # CLI verify-log 输出合法 UTF-8 JSON
+        with mock.patch.dict(os.environ, {"FLICK_TOKEN": EXPECTED_TOKEN}):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc = dh.main(["--base-url", self.mock_srv.base_url, "verify-log"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["firstTamperedLine"], 4)
+        self.assertFalse(parsed["valid"])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
-import { SafetyManager, STOP_REASONS } from '../src/safety.mjs';
+import { SafetyManager, STOP_REASONS, verifyLogFile } from '../src/safety.mjs';
 import { createObserver } from '../src/observe.mjs';
 import { createInjector } from '../src/inject.mjs';
 import { createActRunner } from '../src/act.mjs';
@@ -24,6 +24,7 @@ async function startTestDaemon({
   appAllowlist = [],
   elevated = false,
   tokenFile = null,
+  logFile = null,
   daemonIntegrityLevel,
   targetIntegrityLevel,
   actSleepFn,
@@ -104,7 +105,7 @@ async function startTestDaemon({
   const safety = new SafetyManager({
     native,
     indicator,
-    logSink: (e) => logs.push(e),
+    ...(logFile ? { logFile } : { logSink: (e) => logs.push(e) }),
     ...(approvalTtlMs !== undefined ? { approvalTtlMs } : {}),
     nowFn: () => nowMs,
   });
@@ -1181,5 +1182,83 @@ test('GET /v1/status 与 POST /v1/observe 均返回 display 校准信息', async
     assert.equal(obs.display.screenshot.scale, 1);
   } finally {
     await ctx.close();
+  }
+});
+
+test('GET /v1/log/verify：鉴权、哈希链通过、旧日志 legacy 段与篡改检出与离线 verifyLogFile 一致', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-log-verify-'));
+  const logFile = path.join(tmpDir, 'actions.jsonl');
+
+  // 预先写入 2 条旧版无哈希日志，模拟老版本升级
+  fs.writeFileSync(
+    logFile,
+    [
+      JSON.stringify({ ts: '2026-12-25T00:00:01.000Z', tool: 'observe', result: 'ok' }),
+      JSON.stringify({ ts: '2026-12-25T00:00:02.000Z', tool: 'stop', result: 'stopped' }),
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const ctx = await startTestDaemon({ logFile });
+  const headers = {
+    Authorization: `Bearer ${ctx.token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. 无 token / 错 token -> 401
+    const r401 = await fetch(`${ctx.baseUrl}/v1/log/verify`);
+    assert.equal(r401.status, 401);
+
+    // 2. 通过 HTTP 触发若干动作（含 type 敏感文本）写入哈希链日志
+    await fetch(`${ctx.baseUrl}/v1/observe`, { method: 'POST', headers, body: '{}' });
+    await fetch(`${ctx.baseUrl}/v1/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        goal: '输入并验证不落原文',
+        actions: [{ type: 'type', text: '绝密打字内容_DoNotLog' }],
+      }),
+    });
+    await fetch(`${ctx.baseUrl}/v1/stop`, { method: 'POST', headers, body: '{}' });
+    await fetch(`${ctx.baseUrl}/v1/resume`, { method: 'POST', headers, body: '{}' });
+
+    // 确认落盘日志绝不含 token 或 type 原文
+    const rawLog = fs.readFileSync(logFile, 'utf8');
+    assert.equal(rawLog.includes(ctx.token), false);
+    assert.equal(rawLog.includes('绝密打字内容_DoNotLog'), false);
+
+    // 3. GET /v1/log/verify 返回结果与离线 verifyLogFile 完全一致
+    const verifyRes = await fetch(`${ctx.baseUrl}/v1/log/verify`, { headers });
+    assert.equal(verifyRes.status, 200);
+    const body = await verifyRes.json();
+    const expected = verifyLogFile(logFile);
+    assert.deepEqual(body, expected);
+    assert.equal(body.ok, true);
+    assert.equal(body.valid, true);
+    assert.equal(body.legacyEntries, 2);
+    assert.deepEqual(body.legacySegments, [{ startLine: 1, endLine: 2, count: 2 }]);
+    assert.ok(body.hashedEntries >= 4);
+    assert.equal(body.firstTamperedLine, null);
+
+    // 4. 篡改第 4 行内容 -> GET /v1/log/verify 检出首个篡改行号为 4
+    const lines = fs.readFileSync(logFile, 'utf8').trimEnd().split('\n');
+    const tampered = JSON.parse(lines[3]);
+    tampered.result = 'tampered_value';
+    lines[3] = JSON.stringify(tampered);
+    fs.writeFileSync(logFile, `${lines.join('\n')}\n`, 'utf8');
+
+    const failRes = await fetch(`${ctx.baseUrl}/v1/log/verify`, { headers });
+    assert.equal(failRes.status, 200);
+    const failBody = await failRes.json();
+    assert.deepEqual(failBody, verifyLogFile(logFile));
+    assert.equal(failBody.ok, false);
+    assert.equal(failBody.valid, false);
+    assert.equal(failBody.firstTamperedLine, 4);
+    assert.equal(failBody.tamperReason, 'hash_mismatch');
+    assert.equal(failBody.total, lines.length);
+  } finally {
+    await ctx.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

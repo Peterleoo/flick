@@ -17,13 +17,13 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`（支持 `persist`）、`/v1/draw/measure`、`/v1/draw/save`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
+API：`GET /v1/status`、`GET /v1/log/verify`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`（支持 `persist`）、`/v1/draw/measure`、`/v1/draw/save`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
 
 ## 安装
 
 Windows 侧：装 Node.js 22+ 与 Tailscale，解压后双击 `deploy/start.bat`（首次自动 `npm install --omit=dev` 装 koffi），把控制台显示的 token 发给 agent 侧配对。详见 `deploy/README-部署.md`。
 
-agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|window-list`。
+agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|window-list|verify-log`。
 
 测试：`cd daemon && node --test test/*.test.mjs`；`cd mcp && node --test test/*.test.mjs`；`python3 -m unittest discover -s helper -p 'test_*.py'`。
 
@@ -62,7 +62,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - `path`（铅笔原语）：`{ type: "path", points: [{ x, y }, ...], strokeWidth?, color?, stroke?, smooth?, animateMs? }`
     - `points` 支持数百点，单条路径上限 **2000 点**；每条 `path` 计 **1 个图形**（单组 100 图形上限不变）；
     - 默认启用向心 **Catmull-Rom** 平滑拟合（传 `smooth: false` 绘制原始折线），**圆头圆角连接**与抗锯齿渲染（半透明笔触无节点重叠发暗）；
-    - `animateMs`（可选，支持单图形或整组默认，上限 `60000` ms）：笔触按约 **30fps** 沿路径弧长逐帧长出（一笔一画），动画期间用户退让（`yielding`）或急停（`Esc` / `/v1/stop`）立即清除并停止动画；**`ttlMs` 从动画完成后开始计时**（即总驻留时长 = `animateMs + ttlMs`）。
+    - `animateMs`（可选，支持单图形或整组默认，上限 `60000` ms）：笔触按约 **30fps** 沿路径弧长逐帧长出（一笔一画），动画期间用户退让（`yielding`）或急停（`Esc` / `/v1/stop`）立即清除并停止动画；**`ttlMs` 从动画完成后开始计时**（即总驻留时长 = `animateMs + ttlMs`）。**同 `id` 增量更新语义**：同 `id` 二次发送或增量追加图形时，组内内容未变（点列、`smooth`、`strokeWidth`、颜色与透明度均未变化）的带 `animateMs` 图形**不重播动画，直接静态显示**；仅新增或内容发生变化的图形播放动画（组有效动画时长按本次实际播放动画的图形取最大值；若全部图形内容未变则立即静态显示并直接开始 `ttlMs` 计时）；清除/过期后重绘或使用不同 `id` 时正常播放动画。
   - 坐标均为**屏幕绝对坐标**；`rect`/`circle`/`ellipse` 支持 `fill`（实心填充色，如 `#2563eb`、`rgba(37,99,235,0.4)`）与 `stroke`（描边色，兼容现有 `color` 作描边色），二者可单独指定（仅传 `fill` 时为无描边实心填充）或同时指定；颜色与粗细（`strokeWidth`）可在整组或单图形覆盖，默认蓝色描边（`#2563eb`）、线宽 `3px`。
 - **标准画框流程与坐标校准**：
   - **先 `observe` 定位控件 `rect`（以 UIA 坐标为准）再画，不要凭截图目测估坐标**：UIA 返回的控件 `rect` 已是 Windows 物理屏幕绝对坐标，可直接传给 `flick_draw` 画框；
@@ -74,7 +74,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - `POST /v1/draw` 响应的 `texts` 数组返回本次绘制中每段文字（`text` 图形及 label 模式 `rect`）的实际像素 `width`/`height`（label `rect` 同时返回自动定框后的 `rect: { x, y, width, height }`）；
   - 需要给目标加文字标签框时，优先直接用 `rect` label 模式（传 `text` + `padding` + `fontSize`），避免手工猜框宽导致文字溢出或留白过大。
 - **分组、自动消失与数量上限**：
-  - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
+  - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时；同 `id` 增量更新时，组内内容未变的带 `animateMs` 图形不重播动画、直接静态显示，仅新增或内容变化的图形播动画）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
   - `POST /v1/draw/clear` 支持按 `id` 清除单组，或不传 `id` 清空全部标注；
   - **同时最多保留 20 组标注，超限时自动淘汰最旧的一组**（响应 `evictedIds` 返回被淘汰的 ID）。
 - **常驻保留（`persist: true`）与用户介入保存提示**：
@@ -186,7 +186,27 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - **恢复运行**：通过托盘右键「启用 Flick（恢复）」、左键双击托盘图标，或调用 `POST /v1/resume` 恢复正常。
 - **忙碌让行**：检测到用户手动输入时注入让行，不跟人抢键盘鼠标（含合成输入宽限）。
 - **焦点守卫**：type/key 前核对前台窗口与子焦点，焦点被切走就阻止输入；click/key/wait 后刷新快照，合法焦点变化不误拦。
-- **脱敏与日志**：密码控件不读 Name/Value；type 日志只记长度；token 不进日志；截图不落盘。
+- **脱敏与日志**：密码控件不读 Name/Value；`type` 日志只记 `textLength` 长度；`token`/`password`/`secret` 等凭据不进日志；截图不落盘。
+- **日志防篡改哈希链**：
+  - **链式签名**：每条 JSONL 动作日志（脱敏后）自动追加 `prevHash` 与 `hash = sha256(prevHash + 规范化条目 JSON)`（对象键递归字典序排序，不含 `prevHash`/`hash` 本身）；首条哈希日志的 `prevHash` 为 64 位全零初始链头（`000...000`），daemon 重启时自动从日志文件末条恢复链头继续衔接。
+  - **旧日志兼容**：升级前已存在的无 `prevHash`/`hash` 旧日志前缀条目向后兼容，校验时汇总报告 `legacySegments`（起止行号与条数）并放行；一旦哈希链启动后，后续若出现无哈希条目（防剥离降级）、删行、插行或改字段，校验立即检出并报告首个篡改行号（1-indexed）。
+  - **离线脚本校验**：
+    ```bash
+    # 默认校验 daemon/actions.jsonl，也可指定任意日志路径；通过退出码 0，失败退出码 1
+    node scripts/verify-log.mjs daemon/actions.jsonl
+    # 输出结构化 JSON（与 GET /v1/log/verify 字段完全一致）
+    node scripts/verify-log.mjs /path/to/actions.jsonl --json
+    ```
+  - **在线接口与 Python helper 校验**：
+    ```bash
+    curl -sS http://127.0.0.1:17891/v1/log/verify \
+      -H "Authorization: Bearer $FLICK_TOKEN"
+    ```
+    ```python
+    import desktop_hand as dh
+    res = dh.verify_log()  # 调 GET /v1/log/verify，返回 total / valid / firstTamperedLine / legacySegments 等
+    ```
+    命令行亦可直接运行：`python3 helper/desktop_hand.py verify-log`。
 - **observe 数据出口遮蔽**：
   - **敏感窗口默认遮蔽**：窗口进程名或标题命中默认敏感清单——密码管理器（1Password / Bitwarden / KeePass 等，类别 `password_manager`）、银行/支付（`bank` / 银行 / 网银 / 支付 / 支付宝 / 微信支付 / Alipay / PayPal / 收银台等，类别 `banking_payment`）、凭据/密码/口令（`credential` / 凭据 / `password` / 密码 / 口令等，类别 `credential`），或命中追加配置（类别 `custom_pattern`）时，`POST /v1/observe` 返回 `masked: true` 与 `reason`（仅说明命中类别，不含敏感原文）、`controls` 只保留 `id`/`role`/`rect` 且 `name` 清空，带 `screenshot: true` 时在 capture 像素层整窗纯色打码（全程内存处理，绝不落盘原图）。
   - **密码控件截图局部打码**：普通窗口（`masked: false`）不受影响；若窗口内存在密码/敏感控件且请求了 `screenshot: true`，capture 层会在降采样与 PNG 编码前将所有密码控件 `rect` 区域纯色像素覆盖（即使节点数超 `maxNodes` 截断也会覆盖），原图不落盘。
@@ -215,7 +235,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
       ```
   - **断连 fail-closed**：`act` 执行期间若 helper/客户端连接断开，已开始批次的安全闸（Esc 急停、`/v1/stop`、用户忙碌让行）照常生效并清理状态；请求体未完整送达前断连则零步执行；daemon 在无请求时不主动执行任何桌面动作。
 
-已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：日志哈希链待补。
+已知边界（v1.1 清单见 `v1.1清单-Lux审查.md`）：六项清单均已代码落地，待真机持续回归验收。
 
 ## 来源与许可
 

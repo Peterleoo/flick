@@ -122,6 +122,15 @@ export function createDaemonServer({
         return;
       }
 
+      if (method === 'GET' && pathname === '/v1/log/verify') {
+        if (!safety || typeof safety.verifyLog !== 'function' || !safety.logFile) {
+          throw new HttpError(501, '动作日志文件未配置');
+        }
+        const result = safety.verifyLog();
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (method === 'POST' && pathname === '/v1/token/rotate') {
         await readJsonBody(req);
         let nextToken;

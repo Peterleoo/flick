@@ -1015,6 +1015,83 @@ export function validateDrawRequest(body, { measureText = null } = {}) {
 }
 
 /**
+ * 计算单个规范化图形的视觉内容指纹（忽略 animateMs 等动画时序参数），
+ * 用于同 id 增量更新时判定图形内容是否变化。
+ */
+export function computeDrawShapeContentKey(shape) {
+  if (!shape || typeof shape !== 'object') return '';
+  if (shape.type === 'path') {
+    const pts = Array.isArray(shape.points) ? shape.points : [];
+    return JSON.stringify([
+      'path',
+      pts.map((p) => [p.x, p.y]),
+      shape.smooth !== false,
+      shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH,
+      shape.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+      shape.alpha ?? DEFAULT_DRAW_ALPHA,
+    ]);
+  }
+  if (shape.type === 'text') {
+    return JSON.stringify([
+      'text',
+      shape.x,
+      shape.y,
+      shape.text,
+      shape.fontSize,
+      shape.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+      shape.alpha ?? DEFAULT_DRAW_ALPHA,
+    ]);
+  }
+  if (shape.type === 'rect') {
+    return JSON.stringify([
+      'rect',
+      shape.x,
+      shape.y,
+      shape.width,
+      shape.height,
+      Boolean(shape.labelMode),
+      shape.labelMode ? shape.text : null,
+      shape.labelMode ? shape.fontSize : null,
+      shape.labelMode ? shape.padding : null,
+      shape.labelMode ? (shape.textColorRgb ?? null) : null,
+      shape.labelMode ? (shape.textAlpha ?? 0) : 0,
+      shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH,
+      shape.strokeRgb ?? null,
+      shape.strokeAlpha ?? 0,
+      shape.fillRgb ?? null,
+      shape.fillAlpha ?? 0,
+    ]);
+  }
+  if (shape.type === 'circle' || shape.type === 'ellipse') {
+    return JSON.stringify([
+      shape.type,
+      shape.cx,
+      shape.cy,
+      shape.rx,
+      shape.ry,
+      shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH,
+      shape.strokeRgb ?? null,
+      shape.strokeAlpha ?? 0,
+      shape.fillRgb ?? null,
+      shape.fillAlpha ?? 0,
+    ]);
+  }
+  if (shape.type === 'arrow' || shape.type === 'line') {
+    return JSON.stringify([
+      shape.type,
+      shape.x1,
+      shape.y1,
+      shape.x2,
+      shape.y2,
+      shape.strokeWidth ?? DEFAULT_DRAW_STROKE_WIDTH,
+      shape.colorRgb ?? DEFAULT_DRAW_COLOR_RGB,
+      shape.alpha ?? DEFAULT_DRAW_ALPHA,
+    ]);
+  }
+  return JSON.stringify(shape);
+}
+
+/**
  * 生成安全的标注日志摘要：只记类型、坐标与文字长度，绝不记录文字原文。
  */
 export function summarizeDrawShape(shape) {
@@ -3051,8 +3128,14 @@ export function createDrawManager({
       const id = validated.id ?? `drw_${crypto.randomBytes(6).toString('hex')}`;
       const evictedIds = [];
 
-      // 同 id 覆盖：先移除旧记录并重插到尾部（最新）
-      if (groups.has(id)) {
+      // 同 id 增量更新：记录旧组内图形内容计数，随后移除旧记录并重插到尾部（最新）
+      const prevGroup = groups.get(id) ?? null;
+      const prevShapeCounts = new Map();
+      if (prevGroup && Array.isArray(prevGroup.shapes)) {
+        for (const prevShape of prevGroup.shapes) {
+          const key = computeDrawShapeContentKey(prevShape);
+          prevShapeCounts.set(key, (prevShapeCounts.get(key) ?? 0) + 1);
+        }
         removeGroupInternal(id);
       }
 
@@ -3064,8 +3147,32 @@ export function createDrawManager({
         evictedIds.push(oldestId);
       }
 
+      // 同 id 增量更新时，组内内容未变的带 animateMs 图形不重播动画（直接静态显示），
+      // 仅新增或内容发生变化的图形播放动画。
+      let groupAnimateMs = 0;
+      const shapes = validated.shapes.map((shape) => {
+        if (prevShapeCounts.size > 0) {
+          const key = computeDrawShapeContentKey(shape);
+          const remaining = prevShapeCounts.get(key) ?? 0;
+          if (remaining > 0) {
+            if (remaining === 1) {
+              prevShapeCounts.delete(key);
+            } else {
+              prevShapeCounts.set(key, remaining - 1);
+            }
+            if (shape.type === 'path' && shape.animateMs > 0) {
+              return { ...shape, animateMs: 0 };
+            }
+            return shape;
+          }
+        }
+        if (shape.type === 'path' && shape.animateMs > groupAnimateMs) {
+          groupAnimateMs = shape.animateMs;
+        }
+        return shape;
+      });
+
       const createdAtMs = nowFn();
-      const groupAnimateMs = validated.animateMs ?? 0;
       const isPersist = validated.persist === true;
       // 非 persist 时 ttlMs 从动画完成后起算；persist 时不随 ttl 消失
       const effectiveTtlMs = isPersist ? null : validated.ttlMs;
@@ -3074,7 +3181,7 @@ export function createDrawManager({
         id,
         persist: isPersist,
         saved: false,
-        shapes: validated.shapes,
+        shapes,
         replayShapes: validated.replayShapes,
         ttlMs: effectiveTtlMs,
         animateMs: groupAnimateMs,
@@ -3117,8 +3224,8 @@ export function createDrawManager({
       });
 
       const texts = [];
-      for (let idx = 0; idx < validated.shapes.length; idx++) {
-        const s = validated.shapes[idx];
+      for (let idx = 0; idx < shapes.length; idx++) {
+        const s = shapes[idx];
         if (s.type === 'text') {
           const actual = rasterizedSizes.get(s);
           texts.push({
@@ -3157,8 +3264,8 @@ export function createDrawManager({
         persist: isPersist,
         ttlMs: effectiveTtlMs,
         ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
-        shapeCount: validated.shapes.length,
-        shapes: validated.shapes.map(summarizeDrawShape),
+        shapeCount: shapes.length,
+        shapes: shapes.map(summarizeDrawShape),
         evictedCount: evictedIds.length,
         ...(controller ? { controller } : {}),
         result: 'ok',
@@ -3173,7 +3280,7 @@ export function createDrawManager({
           ttlMs: effectiveTtlMs,
           ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
           expiresAt: expiresAtMs !== null ? new Date(expiresAtMs).toISOString() : null,
-          shapeCount: validated.shapes.length,
+          shapeCount: shapes.length,
           activeCount: groups.size,
           evictedIds,
           texts,

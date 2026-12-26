@@ -52,6 +52,10 @@ const REDACTED_LOG_KEYS = new Set([
   'secret',
 ]);
 
+// 动作日志防篡改哈希链常量
+export const GENESIS_PREV_HASH = '0'.repeat(64);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
 /**
  * 常量时间比较 Bearer token，防时序侧信道。
  */
@@ -332,6 +336,270 @@ export function canonicalizeJson(value) {
 }
 
 /**
+ * 计算动作日志条目哈希：sha256(prevHash + 规范化条目 JSON)，条目本身剔除 prevHash/hash 字段。
+ */
+export function computeLogEntryHash(prevHash, entry) {
+  const body = {};
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    for (const [k, v] of Object.entries(entry)) {
+      if (k === 'prevHash' || k === 'hash') continue;
+      body[k] = v;
+    }
+  }
+  const canonical = canonicalizeJson(body);
+  return crypto
+    .createHash('sha256')
+    .update(`${String(prevHash)}${canonical}`, 'utf8')
+    .digest('hex');
+}
+
+/**
+ * 从文件尾部安全读取最后一个非空行（按原始字节找换行符，避免跨块截断多字节 UTF-8）。
+ */
+function readLastNonEmptyLine(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size === 0) return null;
+
+  const CHUNK_SIZE = 65536;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    let pos = stat.size;
+    const tailChunks = [];
+    let endTrimmed = false;
+
+    while (pos > 0) {
+      const readSize = Math.min(CHUNK_SIZE, pos);
+      pos -= readSize;
+      const chunk = Buffer.allocUnsafe(readSize);
+      fs.readSync(fd, chunk, 0, readSize, pos);
+
+      let sliceEnd = readSize;
+      if (!endTrimmed) {
+        while (
+          sliceEnd > 0 &&
+          (chunk[sliceEnd - 1] === 0x0a ||
+            chunk[sliceEnd - 1] === 0x0d ||
+            chunk[sliceEnd - 1] === 0x20 ||
+            chunk[sliceEnd - 1] === 0x09)
+        ) {
+          sliceEnd--;
+        }
+        if (sliceEnd === 0) {
+          continue;
+        }
+        endTrimmed = true;
+      }
+
+      const nlIdx = chunk.lastIndexOf(0x0a, sliceEnd - 1);
+      if (nlIdx !== -1) {
+        tailChunks.push(chunk.subarray(nlIdx + 1, sliceEnd));
+        break;
+      }
+      tailChunks.push(chunk.subarray(0, sliceEnd));
+    }
+
+    if (tailChunks.length === 0) return null;
+    tailChunks.reverse();
+    const line = Buffer.concat(tailChunks)
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .trim();
+    return line || null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * 从已有动作日志文件末条恢复哈希链头；文件不存在、为空或末条为旧版无哈希条目时返回初始链头。
+ */
+export function recoverLogChainHead(filePath, { logger = null } = {}) {
+  try {
+    const lastLine = readLastNonEmptyLine(filePath);
+    if (!lastLine) return GENESIS_PREV_HASH;
+    const parsed = JSON.parse(lastLine);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof parsed.hash === 'string' &&
+      SHA256_HEX_RE.test(parsed.hash)
+    ) {
+      return parsed.hash;
+    }
+    return GENESIS_PREV_HASH;
+  } catch (err) {
+    try {
+      logger?.warn?.(
+        `[safety] 恢复动作日志哈希链头失败，回退初始链头: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } catch {
+      // ignore
+    }
+    return GENESIS_PREV_HASH;
+  }
+}
+
+/**
+ * 校验 JSONL 动作日志内容防篡改哈希链。
+ * - 兼容旧版无 prevHash/hash 前缀条目并汇总报告 legacySegments；
+ * - 哈希链一旦启动，后续出现无哈希条目、prevHash 不匹配或 hash 不匹配均判定篡改并报告首个篡改行号（1-indexed）。
+ */
+export function verifyLogContent(rawContent, { logFile = null } = {}) {
+  const text = typeof rawContent === 'string' ? rawContent.replace(/^\uFEFF/, '') : '';
+  const lines = text.split(/\r?\n/);
+
+  let total = 0;
+  let hashedEntries = 0;
+  let legacyEntries = 0;
+  const legacySegments = [];
+  let chainStarted = false;
+  let expectedPrevHash = GENESIS_PREV_HASH;
+  let headHash = null;
+  let firstTamperedLine = null;
+  let tamperReason = null;
+  let error = null;
+
+  const markTampered = (lineNo, reason, message) => {
+    if (firstTamperedLine === null) {
+      firstTamperedLine = lineNo;
+      tamperReason = reason;
+      error = message;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+
+    const lineNo = i + 1;
+    total += 1;
+
+    if (firstTamperedLine !== null) {
+      continue;
+    }
+
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      markTampered(lineNo, 'invalid_json', `第 ${lineNo} 行不是合法 JSON`);
+      continue;
+    }
+
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      markTampered(lineNo, 'invalid_entry', `第 ${lineNo} 行不是 JSON 对象`);
+      continue;
+    }
+
+    const hasPrevHash = Object.prototype.hasOwnProperty.call(entry, 'prevHash');
+    const hasHash = Object.prototype.hasOwnProperty.call(entry, 'hash');
+
+    if (!hasPrevHash && !hasHash) {
+      if (chainStarted) {
+        markTampered(
+          lineNo,
+          'missing_hash_after_chain',
+          `第 ${lineNo} 行缺少哈希链字段（哈希链启动后不允许无哈希条目）`
+        );
+        continue;
+      }
+      legacyEntries += 1;
+      const lastSeg = legacySegments[legacySegments.length - 1];
+      if (lastSeg && lastSeg.endLine + 1 === lineNo) {
+        lastSeg.endLine = lineNo;
+        lastSeg.count += 1;
+      } else {
+        legacySegments.push({ startLine: lineNo, endLine: lineNo, count: 1 });
+      }
+      continue;
+    }
+
+    if (
+      !hasPrevHash ||
+      !hasHash ||
+      typeof entry.prevHash !== 'string' ||
+      typeof entry.hash !== 'string' ||
+      !SHA256_HEX_RE.test(entry.prevHash) ||
+      !SHA256_HEX_RE.test(entry.hash)
+    ) {
+      markTampered(
+        lineNo,
+        'invalid_hash_fields',
+        `第 ${lineNo} 行 prevHash/hash 字段缺失或格式非法`
+      );
+      continue;
+    }
+
+    if (entry.prevHash !== expectedPrevHash) {
+      markTampered(
+        lineNo,
+        'prev_hash_mismatch',
+        `第 ${lineNo} 行 prevHash 不匹配（可能存在删行、插行或断链）`
+      );
+      continue;
+    }
+
+    const expectedHash = computeLogEntryHash(entry.prevHash, entry);
+    if (entry.hash !== expectedHash) {
+      markTampered(
+        lineNo,
+        'hash_mismatch',
+        `第 ${lineNo} 行 hash 校验失败（条目内容已被篡改）`
+      );
+      continue;
+    }
+
+    chainStarted = true;
+    expectedPrevHash = entry.hash;
+    headHash = entry.hash;
+    hashedEntries += 1;
+  }
+
+  const valid = firstTamperedLine === null;
+  return {
+    ok: valid,
+    valid,
+    ...(logFile ? { logFile } : {}),
+    total,
+    hashedEntries,
+    legacyEntries,
+    hasLegacy: legacyEntries > 0,
+    legacySegments,
+    firstTamperedLine,
+    tamperReason,
+    error,
+    headHash,
+  };
+}
+
+/**
+ * 校验磁盘上的 JSONL 动作日志文件防篡改哈希链。
+ */
+export function verifyLogFile(filePath) {
+  const resolved = path.resolve(String(filePath));
+  if (!fs.existsSync(resolved)) {
+    return {
+      ok: false,
+      valid: false,
+      logFile: resolved,
+      total: 0,
+      hashedEntries: 0,
+      legacyEntries: 0,
+      hasLegacy: false,
+      legacySegments: [],
+      firstTamperedLine: null,
+      tamperReason: 'log_file_not_found',
+      error: `日志文件不存在: ${resolved}`,
+      headHash: null,
+    };
+  }
+  const content = fs.readFileSync(resolved, 'utf8');
+  return verifyLogContent(content, { logFile: resolved });
+}
+
+/**
  * 计算规范化 JSON 的 SHA-256 十六进制哈希。
  */
 export function sha256CanonicalJson(value) {
@@ -489,6 +757,11 @@ export class SafetyManager {
     this.escTimer = null;
     this.hotkeyRegistered = false;
     this.hotkeyId = null;
+
+    // 动作日志防篡改哈希链头：启动时从文件末条恢复，空文件或旧版无哈希日志回退 GENESIS_PREV_HASH
+    this.lastLogHash = this.logFile
+      ? recoverLogChainHead(this.logFile, { logger: this.logger })
+      : GENESIS_PREV_HASH;
 
     // 合成输入宽限追踪（采用 uint32 tick 避免系统校时干扰）
     this.lastSyntheticStartTick = null;
@@ -1009,23 +1282,69 @@ export class SafetyManager {
   }
 
   /**
-   * 追加一条脱敏 JSONL 动作日志。
+   * 获取当前动作日志哈希链头。
+   */
+  getLogChainHead() {
+    return this.lastLogHash;
+  }
+
+  /**
+   * 校验当前动作日志文件的防篡改哈希链。
+   */
+  verifyLog() {
+    if (!this.logFile) {
+      return {
+        ok: false,
+        valid: false,
+        total: 0,
+        hashedEntries: 0,
+        legacyEntries: 0,
+        hasLegacy: false,
+        legacySegments: [],
+        firstTamperedLine: null,
+        tamperReason: 'log_file_not_configured',
+        error: '未配置动作日志文件',
+        headHash: null,
+      };
+    }
+    return verifyLogFile(this.logFile);
+  }
+
+  /**
+   * 追加一条脱敏并带防篡改哈希链（prevHash/hash）的 JSONL 动作日志。
    */
   logAction(entry) {
     const sanitized = stripSecretsForLog({
       ts: new Date(this.nowFn()).toISOString(),
       ...entry,
     });
+    delete sanitized.prevHash;
+    delete sanitized.hash;
+
+    const prevHash = this.lastLogHash ?? GENESIS_PREV_HASH;
+    const hash = computeLogEntryHash(prevHash, sanitized);
+    const chained = {
+      ...sanitized,
+      prevHash,
+      hash,
+    };
+
     if (typeof this.logSink === 'function') {
-      this.logSink(sanitized);
-      return;
+      this.lastLogHash = hash;
+      this.logSink(chained);
+      return chained;
     }
-    if (!this.logFile) return;
+    if (!this.logFile) {
+      this.lastLogHash = hash;
+      return chained;
+    }
     try {
       fs.mkdirSync(path.dirname(this.logFile), { recursive: true });
-      fs.appendFileSync(this.logFile, `${JSON.stringify(sanitized)}\n`, 'utf8');
+      fs.appendFileSync(this.logFile, `${JSON.stringify(chained)}\n`, 'utf8');
+      this.lastLogHash = hash;
     } catch {
       // 日志写失败不崩溃主流程
     }
+    return chained;
   }
 }
