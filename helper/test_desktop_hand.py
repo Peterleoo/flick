@@ -306,17 +306,34 @@ class _MockDaemonServer:
                 if method == "POST" and self.path == "/v1/draw":
                     shapes = (parsed_body or {}).get("shapes") or []
                     gid = (parsed_body or {}).get("id") or "drw_mock_1"
+                    persist = bool((parsed_body or {}).get("persist"))
                     ttl = (parsed_body or {}).get("ttlMs") or 5000
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "id": gid,
-                            "ttlMs": min(60000, int(ttl)),
-                            "expiresAt": "2026-12-26T08:45:00.000Z",
+                            "persist": persist,
+                            "ttlMs": None if persist else min(60000, int(ttl)),
+                            "expiresAt": None if persist else "2026-12-26T08:45:00.000Z",
                             "shapeCount": len(shapes),
                             "activeCount": 1,
                             "evictedIds": [],
+                        },
+                    )
+                    return
+
+                if method == "POST" and self.path == "/v1/draw/save":
+                    gid = (parsed_body or {}).get("id") or "drw_mock_1"
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "id": gid,
+                            "ids": [gid],
+                            "pngPath": "F:\\flick\\saves\\20261226-093045-123.png",
+                            "jsonPath": "F:\\flick\\saves\\20261226-093045-123.json",
+                            "shapeCount": 1,
                         },
                     )
                     return
@@ -814,6 +831,49 @@ class DesktopHandClientTests(unittest.TestCase):
                 self.assertTrue(parsed["ok"])
                 if expected_chinese:
                     self.assertIn(expected_chinese, out)
+
+    def test_draw_persist_and_save_draw(self):
+        """验证 draw(..., persist=True) 与 save_draw(id=...) 的客户端与模块级调用。"""
+        client = dh.DesktopHandClient(base_url=self.mock_srv.base_url, token=EXPECTED_TOKEN)
+        res = client.draw(
+            [{"type": "rect", "x": 100, "y": 100, "width": 120, "height": 60}],
+            id="persist_py_1",
+            persist=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["persist"])
+        self.assertIsNone(res["ttlMs"])
+        req = self.mock_srv.requests[-1]
+        self.assertEqual((req["method"], req["path"]), ("POST", "/v1/draw"))
+        self.assertTrue(req["body"]["persist"])
+
+        saved = client.save_draw(id="persist_py_1")
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["id"], "persist_py_1")
+        save_req = self.mock_srv.requests[-1]
+        self.assertEqual((save_req["method"], save_req["path"]), ("POST", "/v1/draw/save"))
+        self.assertEqual(save_req["body"], {"id": "persist_py_1"})
+        self.assertEqual(save_req["controller"], "muse")
+
+        mod_draw = dh.draw(
+            [{"type": "circle", "cx": 200, "cy": 200, "r": 25}],
+            persist=True,
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+            controller="antigravity",
+        )
+        self.assertTrue(mod_draw["persist"])
+        self.assertTrue(self.mock_srv.requests[-1]["body"]["persist"])
+
+        mod_save = dh.save_draw(
+            base_url=self.mock_srv.base_url,
+            token=EXPECTED_TOKEN,
+            controller="antigravity",
+        )
+        self.assertTrue(mod_save["ok"])
+        self.assertEqual(self.mock_srv.requests[-1]["path"], "/v1/draw/save")
+        self.assertEqual(self.mock_srv.requests[-1]["body"], {})
+        self.assertEqual(self.mock_srv.requests[-1]["controller"], "antigravity")
 
     def test_measure_draw_api(self):
         """验证 measure_draw 客户端与模块级调用 POST /v1/draw/measure。"""

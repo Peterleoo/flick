@@ -283,18 +283,25 @@ export const TOOLS = Object.freeze([
   {
     name: 'flick_draw',
     description:
-      '在 Windows 屏幕上绘制或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height,fill?,stroke?)、circle/ellipse(cx,cy,rx,ry,fill?,stroke?)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)、path(points,strokeWidth?,color?,smooth?,animateMs?)；path 为铅笔原语（points 最多 2000 点，默认 Catmull-Rom 曲线平滑可传 smooth:false 关闭，圆头圆角抗锯齿，一条算一个图形，可选 animateMs 按约 30fps 沿路径逐帧长出）；rect/circle/ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独（仅 fill 时无描边）或同时指定，默认蓝色描边；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms；含 animateMs 时 ttlMs 从动画完成后起算，即总驻留 = animateMs + ttlMs）自动消失，同时最多 20 组超限淘汰最旧；op="clear" 按 id 或清空全部标注。用户介入退让（yielding）或按 Esc 急停时立即清除全部标注与进行中的动画。审计日志只记图形类型/坐标/文字长度/点数，不记原文。',
+      '在 Windows 屏幕上绘制、保存或清除透明 click-through 标注 overlay（不抢焦点、不挡鼠标；坐标为屏幕绝对坐标）。op="draw"（默认）绘制 shapes 数组，支持 text(x,y,text,fontSize,color)、rect(x,y,width,height,fill?,stroke?)、circle/ellipse(cx,cy,rx,ry,fill?,stroke?)、arrow(x1,y1,x2,y2)、line(x1,y1,x2,y2)、path(points,strokeWidth?,color?,smooth?,animateMs?)；path 为铅笔原语（points 最多 2000 点，默认 Catmull-Rom 曲线平滑可传 smooth:false 关闭，圆头圆角抗锯齿，一条算一个图形，可选 animateMs 按约 30fps 沿路径逐帧长出）；rect/circle/ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独（仅 fill 时无描边）或同时指定，默认蓝色描边；每组带 id 与 ttlMs（默认 5000ms，上限 60000ms；含 animateMs 时 ttlMs 从动画完成后起算，即总驻留 = animateMs + ttlMs）自动消失，同时最多 20 组超限淘汰最旧；支持 persist=true（常驻保留：不随 ttlMs 消失、用户介入退让时保留在桌面并在右下角弹出可点击提示卡「保留这幅标注？[保存][保留在桌面][丢弃]」，15 秒超时默认保留在桌面；普通标注仍维持退让全隐）；op="save" 调用 POST /v1/draw/save 按 id（或省略保存当前 persist/活动标注）将标注区域裁剪截图 PNG 与可回放 shapes JSON 存入 F:\\flick\\saves\\（时间戳命名）；op="clear" 按 id 或清空全部标注。按 Esc 急停全清含 persist（急停前若有未保存 persist 会在日志记录一条）。审计日志只记图形类型/坐标/文字长度/点数，不记原文。',
     inputSchema: {
       type: 'object',
       properties: {
         op: {
           type: 'string',
-          enum: ['draw', 'clear'],
-          description: '操作类型：draw 绘制标注（默认）；clear 清除标注（按 id 或全清）。',
+          enum: ['draw', 'clear', 'save'],
+          description:
+            '操作类型：draw 绘制标注（默认）；clear 清除标注（按 id 或全清）；save 保存标注区域裁剪 PNG 与可回放 shapes JSON（按 id 或当前 persist）。',
         },
         id: {
           type: 'string',
-          description: '标注组 ID：draw 时可选（省略自动生成，同 ID 覆盖并重置 TTL）；clear 时传则仅清该组，省略则清全部。',
+          description:
+            '标注组 ID：draw 时可选（省略自动生成，同 ID 覆盖并重置计时）；clear 时传则仅清该组，省略则清全部；save 时传则仅保存该组，省略则保存当前 persist/活动标注。',
+        },
+        persist: {
+          type: 'boolean',
+          description:
+            '是否常驻保留（默认 false）：true 时不随 ttlMs 消失、用户介入退让不自动清除并在右下角弹出可点击保存/保留/丢弃提示卡（15 秒超时默认保留在桌面）；Esc 急停仍全清。仅 op="draw" 时有效。',
         },
         ttlMs: {
           type: 'number',
@@ -853,8 +860,8 @@ export function createMcpHandler({
 
     async flick_draw(args) {
       const op = args.op ?? 'draw';
-      if (op !== 'draw' && op !== 'clear') {
-        return makeTextResult('参数错误：op 必须为 draw 或 clear。', true);
+      if (op !== 'draw' && op !== 'clear' && op !== 'save') {
+        return makeTextResult('参数错误：op 必须为 draw、clear 或 save。', true);
       }
 
       if (op === 'clear') {
@@ -867,11 +874,22 @@ export function createMcpHandler({
         return formatDaemonErrorResult(resp);
       }
 
+      if (op === 'save') {
+        const body = {};
+        if (args.id !== undefined) body.id = args.id;
+        const resp = await callDaemon('POST', '/v1/draw/save', body);
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          return makeTextResult(JSON.stringify(resp.data ?? {}, null, 2), false);
+        }
+        return formatDaemonErrorResult(resp);
+      }
+
       if (!Array.isArray(args.shapes) || args.shapes.length === 0) {
         return makeTextResult('参数错误：op 为 draw 时 shapes 必须为非空数组。', true);
       }
       const body = { shapes: args.shapes };
       if (args.id !== undefined) body.id = args.id;
+      if (args.persist !== undefined) body.persist = Boolean(args.persist);
       if (args.ttlMs !== undefined) body.ttlMs = args.ttlMs;
       if (args.color !== undefined) body.color = args.color;
       if (args.stroke !== undefined) body.stroke = args.stroke;

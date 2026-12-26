@@ -101,6 +101,8 @@ const BI_RGB = 0;
 const HWND_TOPMOST = -1;
 const HWND_MESSAGE = -3;
 const WS_POPUP = 0x80000000;
+const SS_NOTIFY = 0x00000100;
+const WS_EX_TRANSPARENT = 0x00000020;
 const SW_HIDE = 0;
 const SWP_NOSIZE = 0x0001;
 const SWP_NOMOVE = 0x0002;
@@ -118,6 +120,7 @@ const NIF_TIP = 0x00000004;
 const IDI_APPLICATION = 32512;
 const PM_REMOVE = 0x0001;
 const WM_NULL = 0x0000;
+const WM_LBUTTONUP = 0x0202;
 const WM_HOTKEY = 0x0312;
 const WM_APP = 0x8000;
 const WM_TRAYICON = WM_APP + 1;
@@ -1379,6 +1382,7 @@ export function createNative() {
   const getApi = () => ensureWin32Bindings();
   const trayHandlers = new Map(); // hwnd -> { id, onEvent }
   const hotkeyHandlers = new Map(); // id -> { hwnd, modifiers, vk, onTrigger }
+  const interactiveHandlers = new Map(); // hwnd -> { onClick }
 
   function getProcessName(pid) {
     const api = getApi();
@@ -1975,17 +1979,20 @@ export function createNative() {
     },
 
     /**
-     * 创建分层 click-through 置顶无标题 overlay 窗口（不抢焦点、不进任务栏）。
+     * 创建分层置顶无标题 overlay 窗口（不抢焦点、不进任务栏；非 WS_EX_TRANSPARENT 时启用 SS_NOTIFY 以接收点击）。
      */
-    createOverlayWindow({ exStyle }) {
+    createOverlayWindow({ exStyle, clickable = false }) {
       const api = getApi();
       const hInstance = Number(api.kernel32.GetModuleHandleW(null));
+      const ex = exStyle >>> 0;
+      const isClickable = Boolean(clickable) || (ex & WS_EX_TRANSPARENT) === 0;
+      const dwStyle = isClickable ? (WS_POPUP | SS_NOTIFY) >>> 0 : WS_POPUP;
       const hwnd = Number(
         api.user32.CreateWindowExW(
-          exStyle >>> 0,
+          ex,
           'STATIC',
           '',
-          WS_POPUP,
+          dwStyle,
           0,
           0,
           1,
@@ -2574,20 +2581,203 @@ export function createNative() {
       }
     },
 
+    /**
+     * 使用 UpdateLayeredWindow + GDI 绘制右下角可点击 persist 保存提示卡（非 click-through、不抢焦点）。
+     */
+    renderPersistPromptOverlay(
+      hwnd,
+      {
+        x = 0,
+        y = 0,
+        width = 312,
+        height = 88,
+        title = '保留这幅标注？',
+        buttons = [],
+        bgColorRgb = [24, 24, 28],
+        borderColorRgb = [59, 130, 246],
+        textColorRgb = [255, 255, 255],
+        alpha = 242,
+        onClick = null,
+      } = {}
+    ) {
+      const api = getApi();
+      const w = Math.floor(width);
+      const h = Math.floor(height);
+      const px = Math.floor(x);
+      const py = Math.floor(y);
+      if (!hwnd || w <= 0 || h <= 0) {
+        if (hwnd) {
+          interactiveHandlers.delete(Number(hwnd));
+          api.user32.ShowWindow(hwnd, SW_HIDE);
+        }
+        return false;
+      }
+
+      const screenDC = api.user32.GetDC(0);
+      if (!screenDC) throw new Error('GetDC(0) 失败');
+      let memDC = 0;
+      let titleFont = 0;
+      let btnFont = 0;
+      let oldFont = 0;
+      let hBitmap = 0;
+      let oldBmp = 0;
+      let bgBrush = 0;
+      let borderBrush = 0;
+      const btnBrushes = [];
+      try {
+        memDC = api.gdi32.CreateCompatibleDC(screenDC);
+        if (!memDC) throw new Error('CreateCompatibleDC 失败');
+
+        hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
+        if (!hBitmap) throw new Error('CreateCompatibleBitmap 失败');
+        oldBmp = api.gdi32.SelectObject(memDC, hBitmap);
+
+        bgBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(bgColorRgb));
+        borderBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(borderColorRgb));
+        if (!bgBrush || !borderBrush) throw new Error('CreateSolidBrush 失败');
+
+        api.user32.FillRect(memDC, { left: 0, top: 0, right: w, bottom: h }, bgBrush);
+        api.user32.FrameRect(memDC, { left: 0, top: 0, right: w, bottom: h }, borderBrush);
+
+        titleFont = api.gdi32.CreateFontW(
+          -15,
+          0,
+          0,
+          0,
+          FW_SEMIBOLD,
+          0,
+          0,
+          0,
+          DEFAULT_CHARSET,
+          OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS,
+          CLEARTYPE_QUALITY,
+          DEFAULT_PITCH | FF_SWISS,
+          'Microsoft YaHei UI'
+        );
+        btnFont = api.gdi32.CreateFontW(
+          -13,
+          0,
+          0,
+          0,
+          FW_SEMIBOLD,
+          0,
+          0,
+          0,
+          DEFAULT_CHARSET,
+          OUT_DEFAULT_PRECIS,
+          CLIP_DEFAULT_PRECIS,
+          CLEARTYPE_QUALITY,
+          DEFAULT_PITCH | FF_SWISS,
+          'Microsoft YaHei UI'
+        );
+
+        api.gdi32.SetBkMode(memDC, TRANSPARENT);
+        api.gdi32.SetTextColor(memDC, rgbToColorRef(textColorRgb));
+        if (titleFont) {
+          oldFont = api.gdi32.SelectObject(memDC, titleFont);
+        }
+        api.user32.DrawTextW(
+          memDC,
+          String(title ?? ''),
+          -1,
+          { left: 14, top: 10, right: w - 14, bottom: 36 },
+          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+        );
+
+        if (btnFont) {
+          api.gdi32.SelectObject(memDC, btnFont);
+        }
+        for (const btn of Array.isArray(buttons) ? buttons : []) {
+          const btnRgb =
+            btn.variant === 'primary'
+              ? [37, 99, 235]
+              : btn.variant === 'danger'
+                ? [220, 38, 38]
+                : [63, 63, 70];
+          const bBrush = api.gdi32.CreateSolidBrush(rgbToColorRef(btnRgb));
+          if (bBrush) {
+            btnBrushes.push(bBrush);
+            const rect = {
+              left: Math.floor(btn.x),
+              top: Math.floor(btn.y),
+              right: Math.floor(btn.x + btn.width),
+              bottom: Math.floor(btn.y + btn.height),
+            };
+            api.user32.FillRect(memDC, rect, bBrush);
+            api.user32.DrawTextW(
+              memDC,
+              String(btn.label ?? ''),
+              -1,
+              rect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+            );
+          }
+        }
+
+        const blend = {
+          BlendOp: AC_SRC_OVER,
+          BlendFlags: 0,
+          SourceConstantAlpha: Math.max(0, Math.min(255, Math.round(alpha))),
+          AlphaFormat: 0,
+        };
+        const ok = api.user32.UpdateLayeredWindow(
+          hwnd,
+          screenDC,
+          { x: px, y: py },
+          { cx: w, cy: h },
+          memDC,
+          { x: 0, y: 0 },
+          0,
+          blend,
+          ULW_ALPHA
+        );
+        if (!ok) throw new Error('UpdateLayeredWindow 绘制 persist 提示卡失败');
+        api.user32.SetWindowPos(
+          hwnd,
+          HWND_TOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+        );
+        if (typeof onClick === 'function') {
+          interactiveHandlers.set(Number(hwnd), { onClick });
+        } else {
+          interactiveHandlers.delete(Number(hwnd));
+        }
+        return true;
+      } finally {
+        for (const b of btnBrushes) api.gdi32.DeleteObject(b);
+        if (bgBrush) api.gdi32.DeleteObject(bgBrush);
+        if (borderBrush) api.gdi32.DeleteObject(borderBrush);
+        if (oldFont && memDC) api.gdi32.SelectObject(memDC, oldFont);
+        if (titleFont) api.gdi32.DeleteObject(titleFont);
+        if (btnFont) api.gdi32.DeleteObject(btnFont);
+        if (oldBmp && memDC) api.gdi32.SelectObject(memDC, oldBmp);
+        if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+        if (memDC) api.gdi32.DeleteDC(memDC);
+        api.user32.ReleaseDC(0, screenDC);
+      }
+    },
+
     hideOverlayWindow(hwnd) {
       if (!hwnd) return false;
+      interactiveHandlers.delete(Number(hwnd));
       const api = getApi();
       return Boolean(api.user32.ShowWindow(hwnd, SW_HIDE));
     },
 
     destroyOverlayWindow(hwnd) {
       if (!hwnd) return false;
+      interactiveHandlers.delete(Number(hwnd));
       const api = getApi();
       return Boolean(api.user32.DestroyWindow(hwnd));
     },
 
     /**
-     * 非阻塞排空当前线程的 Win32 窗口消息队列，分发全局热键（WM_HOTKEY）与托盘交互（WM_TRAYICON）。
+     * 非阻塞排空当前线程的 Win32 窗口消息队列，分发全局热键（WM_HOTKEY）、托盘交互（WM_TRAYICON）与可点击浮窗（WM_LBUTTONUP）。
      */
     pumpMessages(maxBatch = 64) {
       const api = getApi();
@@ -2629,6 +2819,22 @@ export function createNative() {
             } catch {
               // 托盘事件回调异常不得拖垮消息泵
             }
+          }
+        } else if (msgId === WM_LBUTTONUP) {
+          const hwnd = Number(msg.hwnd);
+          const entry = interactiveHandlers.get(hwnd);
+          if (entry && typeof entry.onClick === 'function') {
+            const lp = Number(msg.lParam) >>> 0;
+            const localX = (lp << 16) >> 16;
+            const localY = ((lp >>> 16) << 16) >> 16;
+            try {
+              entry.onClick({ hwnd, x: localX, y: localY });
+            } catch {
+              // 交互浮窗回调异常不得拖垮消息泵
+            }
+          } else {
+            api.user32.TranslateMessage(msg);
+            api.user32.DispatchMessageW(msg);
           }
         } else {
           api.user32.TranslateMessage(msg);

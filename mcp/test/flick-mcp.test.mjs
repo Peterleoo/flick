@@ -216,7 +216,10 @@ describe('Flick MCP server', () => {
       assert.match(drawTool.description, /fill/);
       assert.match(drawTool.description, /path/);
       assert.match(drawTool.description, /animateMs/);
-      assert.deepEqual(drawTool.inputSchema.properties.op.enum, ['draw', 'clear']);
+      assert.match(drawTool.description, /persist/);
+      assert.match(drawTool.description, /save/);
+      assert.deepEqual(drawTool.inputSchema.properties.op.enum, ['draw', 'clear', 'save']);
+      assert.equal(drawTool.inputSchema.properties.persist.type, 'boolean');
       assert.equal(drawTool.inputSchema.properties.ttlMs.maximum, 60000);
       assert.equal(drawTool.inputSchema.properties.fill.type, 'string');
       assert.equal(drawTool.inputSchema.properties.stroke.type, 'string');
@@ -291,10 +294,25 @@ describe('Flick MCP server', () => {
             body: {
               ok: true,
               id: req.body.id ?? 'drw_1',
-              ttlMs: req.body.ttlMs ?? 5000,
+              persist: Boolean(req.body.persist),
+              ttlMs: req.body.persist ? null : (req.body.ttlMs ?? 5000),
               shapeCount: req.body.shapes?.length ?? 0,
               activeCount: 1,
               evictedIds: [],
+            },
+          };
+        }
+        if (req.method === 'POST' && req.url === '/v1/draw/save') {
+          const gid = req.body.id ?? 'drw_1';
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              id: gid,
+              ids: [gid],
+              pngPath: 'F:\\flick\\saves\\20261226-093045-123.png',
+              jsonPath: 'F:\\flick\\saves\\20261226-093045-123.json',
+              shapeCount: 1,
             },
           };
         }
@@ -401,12 +419,13 @@ describe('Flick MCP server', () => {
       assert.equal(resumeRes.result.isError, false);
       assert.equal(JSON.parse(resumeRes.result.content[0].text).stopped, false);
 
-      // 7. flick_draw（draw 含 fill/stroke/path/points/animateMs + clear 按 id + clear 全部 + 参数校验）
+      // 7. flick_draw（draw 含 persist/fill/stroke/path/points/animateMs + save + clear 按 id + clear 全部 + 参数校验）
       const drawRes = await client.request('tools/call', {
         name: 'flick_draw',
         arguments: {
           op: 'draw',
           id: 'mcp_box',
+          persist: true,
           ttlMs: 8000,
           color: '#2563eb',
           stroke: '#1d4ed8',
@@ -433,10 +452,13 @@ describe('Flick MCP server', () => {
         },
       });
       assert.equal(drawRes.result.isError, false);
-      assert.equal(JSON.parse(drawRes.result.content[0].text).id, 'mcp_box');
+      const parsedDrawRes = JSON.parse(drawRes.result.content[0].text);
+      assert.equal(parsedDrawRes.id, 'mcp_box');
+      assert.equal(parsedDrawRes.persist, true);
       const drawReq = stub.requests.find((r) => r.url === '/v1/draw');
       assert.deepEqual(drawReq.body, {
         id: 'mcp_box',
+        persist: true,
         ttlMs: 8000,
         color: '#2563eb',
         stroke: '#1d4ed8',
@@ -461,6 +483,21 @@ describe('Flick MCP server', () => {
           },
         ],
       });
+
+      const saveOneRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: { op: 'save', id: 'mcp_box' },
+      });
+      assert.equal(saveOneRes.result.isError, false);
+      const saveReqs = stub.requests.filter((r) => r.url === '/v1/draw/save');
+      assert.deepEqual(saveReqs[0].body, { id: 'mcp_box' });
+
+      const saveAllRes = await client.request('tools/call', {
+        name: 'flick_draw',
+        arguments: { op: 'save' },
+      });
+      assert.equal(saveAllRes.result.isError, false);
+      assert.deepEqual(stub.requests.filter((r) => r.url === '/v1/draw/save')[1].body, {});
 
       const clearOneRes = await client.request('tools/call', {
         name: 'flick_draw',

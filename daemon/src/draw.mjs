@@ -4,7 +4,14 @@
 // 日志只记类型/坐标/文字长度/点数，绝不记原文。
 
 import crypto from 'node:crypto';
-import { OVERLAY_EX_STYLE } from './indicator.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { encodePngFromBgra } from './capture.mjs';
+import {
+  DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
+  INTERACTIVE_OVERLAY_EX_STYLE,
+  OVERLAY_EX_STYLE,
+} from './indicator.mjs';
 
 export const DEFAULT_DRAW_TTL_MS = 5000;
 export const MAX_DRAW_TTL_MS = 60000;
@@ -16,6 +23,18 @@ export const DRAW_ANIMATE_FPS = 30;
 export const DRAW_ANIMATE_FRAME_MS = Math.round(1000 / DRAW_ANIMATE_FPS);
 export const MAX_DRAW_ID_LENGTH = 64;
 export const MAX_DRAW_CANVAS_DIM = 4096;
+
+export const DEFAULT_PERSIST_PROMPT_TIMEOUT_MS = 15000;
+export const DEFAULT_DRAW_SAVES_DIR = 'F:\\flick\\saves';
+export const DEFAULT_SAVE_CROP_PADDING_PX = 16;
+export const PERSIST_PROMPT_TITLE = '保留这幅标注？';
+export const PERSIST_PROMPT_CARD_WIDTH = 312;
+export const PERSIST_PROMPT_CARD_HEIGHT = 88;
+export const PERSIST_PROMPT_ACTIONS = Object.freeze([
+  Object.freeze({ id: 'save', label: '保存', variant: 'primary' }),
+  Object.freeze({ id: 'keep', label: '保留在桌面', variant: 'secondary' }),
+  Object.freeze({ id: 'discard', label: '丢弃', variant: 'danger' }),
+]);
 
 export const DEFAULT_DRAW_COLOR = '#2563eb';
 export const DEFAULT_DRAW_COLOR_RGB = Object.freeze([37, 99, 235]); // 与 acting 蓝一致
@@ -833,6 +852,68 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
 }
 
 /**
+ * 生成可回放的原始图形数组（深拷贝并补齐组级默认样式，可直接回传 POST /v1/draw 回放）。
+ */
+function buildReplayableShapes(rawShapes, groupRaw = {}) {
+  const hasGroupColor = groupRaw.color !== undefined && groupRaw.color !== null && groupRaw.color !== '';
+  const hasGroupStroke = groupRaw.stroke !== undefined;
+  const hasGroupFill = groupRaw.fill !== undefined;
+  const groupStrokeWidth = groupRaw.strokeWidth ?? groupRaw.thickness;
+  const hasGroupStrokeWidth = groupStrokeWidth !== undefined && groupStrokeWidth !== null;
+  const hasGroupAnimateMs = groupRaw.animateMs !== undefined && groupRaw.animateMs !== null;
+
+  return rawShapes.map((shape) => {
+    const cloned = JSON.parse(JSON.stringify(shape));
+    const type = cloned.type;
+    if (type === 'rect' || type === 'circle' || type === 'ellipse') {
+      if (cloned.fill === undefined && hasGroupFill) {
+        cloned.fill = groupRaw.fill;
+      }
+      if (cloned.stroke === undefined && cloned.color === undefined) {
+        if (hasGroupStroke) {
+          cloned.stroke = groupRaw.stroke;
+        } else if (hasGroupColor) {
+          cloned.color = groupRaw.color;
+        }
+      }
+      if (cloned.strokeWidth === undefined && cloned.thickness === undefined && hasGroupStrokeWidth) {
+        cloned.strokeWidth = groupStrokeWidth;
+      }
+    } else if (type === 'text') {
+      if (cloned.color === undefined && hasGroupColor) {
+        cloned.color = groupRaw.color;
+      }
+    } else if (type === 'path') {
+      if (cloned.stroke === undefined && cloned.color === undefined) {
+        if (hasGroupStroke && groupRaw.stroke !== null && groupRaw.stroke !== false && groupRaw.stroke !== 'none') {
+          cloned.stroke = groupRaw.stroke;
+        } else if (hasGroupColor) {
+          cloned.color = groupRaw.color;
+        }
+      }
+      if (cloned.strokeWidth === undefined && cloned.thickness === undefined && hasGroupStrokeWidth) {
+        cloned.strokeWidth = groupStrokeWidth;
+      }
+      if (cloned.animateMs === undefined && hasGroupAnimateMs) {
+        cloned.animateMs = groupRaw.animateMs;
+      }
+    } else if (type === 'arrow' || type === 'line') {
+      if (cloned.stroke === undefined && cloned.color === undefined) {
+        if (hasGroupStroke && groupRaw.stroke !== null && groupRaw.stroke !== false && groupRaw.stroke !== 'none') {
+          cloned.stroke = groupRaw.stroke;
+        } else if (hasGroupColor) {
+          cloned.color = groupRaw.color;
+        }
+      }
+      if (cloned.strokeWidth === undefined && cloned.thickness === undefined && hasGroupStrokeWidth) {
+        cloned.strokeWidth = groupStrokeWidth;
+      }
+    }
+    return cloned;
+  });
+}
+
+/**
  * 校验并规范化 POST /v1/draw 请求体。
  */
 export function validateDrawRequest(body, { measureText = null } = {}) {
@@ -851,6 +932,11 @@ export function validateDrawRequest(body, { measureText = null } = {}) {
     }
     id = trimmed;
   }
+
+  if (body.persist !== undefined && typeof body.persist !== 'boolean') {
+    throw new DrawValidationError('persist 必须为布尔值');
+  }
+  const persist = body.persist === true;
 
   let ttlMs = DEFAULT_DRAW_TTL_MS;
   if (body.ttlMs !== undefined && body.ttlMs !== null) {
@@ -916,11 +1002,15 @@ export function validateDrawRequest(body, { measureText = null } = {}) {
     }
   }
 
+  const replayShapes = buildReplayableShapes(body.shapes, body);
+
   return {
     id,
+    persist,
     ttlMs,
     animateMs: effectiveAnimateMs,
     shapes,
+    replayShapes,
   };
 }
 
@@ -1991,11 +2081,123 @@ export function buildDrawPixelsBGRA({
 }
 
 /**
+ * 纯函数：生成保存文件用的时间戳命名（YYYYMMDD-HHMMSS-mmm，Windows 文件名安全）。
+ */
+export function formatSaveTimestamp(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const pad3 = (n) => String(n).padStart(3, '0');
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}-${pad3(d.getMilliseconds())}`;
+}
+
+/**
+ * 纯函数：计算保存标注裁剪截图的屏幕区域（基于图形包围盒适度留白并按屏幕裁剪）。
+ */
+export function computeSaveCropBounds(
+  shapes,
+  { clipRect = null, padding = DEFAULT_SAVE_CROP_PADDING_PX } = {}
+) {
+  const base = computeDrawBounds(shapes, { clipRect });
+  if (!base) return null;
+  const pad = Math.max(0, Math.floor(Number(padding) || 0));
+  let left = base.x - pad;
+  let top = base.y - pad;
+  let right = base.x + base.width + pad;
+  let bottom = base.y + base.height + pad;
+
+  if (
+    clipRect &&
+    Number.isFinite(clipRect.width) &&
+    clipRect.width > 0 &&
+    Number.isFinite(clipRect.height) &&
+    clipRect.height > 0
+  ) {
+    const cx = Math.floor(Number.isFinite(clipRect.x) ? clipRect.x : 0);
+    const cy = Math.floor(Number.isFinite(clipRect.y) ? clipRect.y : 0);
+    const cr = cx + Math.floor(clipRect.width);
+    const cb = cy + Math.floor(clipRect.height);
+    left = Math.max(cx, left);
+    top = Math.max(cy, top);
+    right = Math.min(cr, right);
+    bottom = Math.min(cb, bottom);
+  }
+
+  const width = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(1, right - left));
+  const height = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(1, bottom - top));
+  return { x: left, y: top, width, height };
+}
+
+/**
+ * 纯函数：计算右下角 persist 保存提示卡布局（可点击、非 click-through、不抢焦点，自动避开任务栏）。
+ */
+export function computePersistPromptLayout(workArea, { margin = 16 } = {}) {
+  const wx = Math.floor(workArea?.x ?? 0);
+  const wy = Math.floor(workArea?.y ?? 0);
+  const ww = Math.max(0, Math.floor(workArea?.width ?? 1280));
+  const wh = Math.max(0, Math.floor(workArea?.height ?? 720));
+  const width = PERSIST_PROMPT_CARD_WIDTH;
+  const height = PERSIST_PROMPT_CARD_HEIGHT;
+  const x = Math.max(wx, wx + ww - width - margin);
+  const y = Math.max(wy, wy + wh - height - margin);
+
+  const btnY = 44;
+  const btnH = 30;
+  const buttons = [
+    { ...PERSIST_PROMPT_ACTIONS[0], x: 14, y: btnY, width: 76, height: btnH },
+    { ...PERSIST_PROMPT_ACTIONS[1], x: 98, y: btnY, width: 114, height: btnH },
+    { ...PERSIST_PROMPT_ACTIONS[2], x: 220, y: btnY, width: 78, height: btnH },
+  ];
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    title: PERSIST_PROMPT_TITLE,
+    exStyle: INTERACTIVE_OVERLAY_EX_STYLE,
+    buttons,
+  };
+}
+
+/**
+ * 纯函数：命中测试右下角 persist 提示卡中的三个操作按钮（窗口局部坐标）。
+ */
+export function hitTestPersistPromptButton(layout, localX, localY) {
+  if (!layout || !Array.isArray(layout.buttons)) return null;
+  if (!isFiniteNum(localX) || !isFiniteNum(localY)) return null;
+  for (const btn of layout.buttons) {
+    if (
+      localX >= btn.x &&
+      localX < btn.x + btn.width &&
+      localY >= btn.y &&
+      localY < btn.y + btn.height
+    ) {
+      return btn;
+    }
+  }
+  return null;
+}
+
+const EMERGENCY_STOP_REASONS = new Set([
+  'esc_emergency_stop',
+  'hotkey_emergency_stop',
+  'tray_disable',
+  'api_stop',
+  'stopped',
+]);
+
+function isEmergencyStopReason(reason) {
+  return typeof reason === 'string' && EMERGENCY_STOP_REASONS.has(reason);
+}
+
+/**
  * 创建屏幕标注管理器实例。
  * - 复用 indicator 的透明分层窗口路线（OVERLAY_EX_STYLE: click-through、不抢焦点）
- * - 每组标注独立 id + ttlMs（默认 5000，上限 60000），到期自动清除并重绘
- * - 同时最多 20 组，超限按 FIFO 淘汰最旧组
- * - 与 indicator（yielding 退让）与 safety（Esc 急停 / stop）接线自动全清
+ * - 每组标注独立 id + ttlMs（默认 5000，上限 60000），到期自动清除并重绘；
+ *   支持 persist=true：不随 ttl 消失、用户介入退让时保留在桌面并在右下角弹可点击提示卡
+ *   （「保留这幅标注？[保存][保留在桌面][丢弃]」，15 秒超时默认保留在桌面）
+ * - 同时最多 20 组，超限优先淘汰最旧非 persist 组，否则淘汰最旧组
+ * - Esc 急停全清含 persist，急停前若有未保存 persist 标注会在动作日志记录一条
  * - Win32 渲染失败只记日志绝不崩溃主流程
  */
 export function createDrawManager({
@@ -2005,14 +2207,29 @@ export function createDrawManager({
   logger = console,
   maxGroups = MAX_DRAW_GROUPS,
   animateFrameMs = DRAW_ANIMATE_FRAME_MS,
+  savesDir = DEFAULT_DRAW_SAVES_DIR,
+  promptTimeoutMs = DEFAULT_PERSIST_PROMPT_TIMEOUT_MS,
+  promptPollIntervalMs = 50,
+  userInputPollIntervalMs = DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
   setTimeoutFn = setTimeout,
   clearTimeoutFn = clearTimeout,
   nowFn = () => Date.now(),
 } = {}) {
   const groupLimit = Math.max(1, Math.floor(maxGroups));
   const frameIntervalMs = Math.max(1, Math.round(Number(animateFrameMs) || DRAW_ANIMATE_FRAME_MS));
-  const groups = new Map(); // id -> { id, shapes, ttlMs, animateMs, createdAtMs, expiresAtMs, animating, animElapsedMs, animTimer, timer }
+  const resolvedPromptTimeoutMs =
+    Number.isFinite(promptTimeoutMs) && promptTimeoutMs > 0
+      ? Math.floor(promptTimeoutMs)
+      : DEFAULT_PERSIST_PROMPT_TIMEOUT_MS;
+  const groups = new Map(); // id -> { id, persist, saved, shapes, replayShapes, ttlMs, animateMs, createdAtMs, expiresAtMs, animating, animElapsedMs, animTimer, timer }
   let drawHwnd = 0;
+  let promptHwnd = 0;
+  let promptVisible = false;
+  let promptLayout = null;
+  let promptTimer = null;
+  let promptPumpTimer = null;
+  let persistRearmState = 'none'; // 'none' | 'wait_idle' | 'wait_busy'
+  let persistRearmTimer = null;
   let disposed = false;
   let unsubscribeIndicator = null;
 
@@ -2049,6 +2266,18 @@ export function createDrawManager({
     return drawHwnd;
   }
 
+  function ensurePromptWindow() {
+    if (promptHwnd || disposed) return promptHwnd;
+    if (!native || typeof native.createOverlayWindow !== 'function') return 0;
+    const hwnd = safeCall('createOverlayWindow(persistPrompt)', () =>
+      native.createOverlayWindow({ exStyle: INTERACTIVE_OVERLAY_EX_STYLE, clickable: true })
+    );
+    if (hwnd) {
+      promptHwnd = hwnd;
+    }
+    return promptHwnd;
+  }
+
   function hideDrawWindow() {
     if (!drawHwnd || !native || typeof native.hideOverlayWindow !== 'function') return;
     safeCall('hideOverlayWindow(draw)', () => native.hideOverlayWindow(drawHwnd));
@@ -2068,6 +2297,441 @@ export function createDrawManager({
       if (pr && pr.width > 0 && pr.height > 0) return pr;
     }
     return null;
+  }
+
+  function getWorkArea() {
+    if (native && typeof native.getPrimaryScreenInfo === 'function') {
+      const pr = safeCall('getPrimaryScreenInfo', () => native.getPrimaryScreenInfo());
+      if (pr && pr.workArea && pr.workArea.width > 0 && pr.workArea.height > 0) {
+        return pr.workArea;
+      }
+      if (pr && pr.width > 0 && pr.height > 0) {
+        return { x: pr.x ?? 0, y: pr.y ?? 0, width: pr.width, height: pr.height };
+      }
+    }
+    return { x: 0, y: 0, width: 1280, height: 720 };
+  }
+
+  function getPersistGroups() {
+    const list = [];
+    for (const group of groups.values()) {
+      if (group.persist) list.push(group);
+    }
+    return list;
+  }
+
+  function hasPersistGroups() {
+    for (const group of groups.values()) {
+      if (group.persist) return true;
+    }
+    return false;
+  }
+
+  function clearPromptTimer() {
+    if (promptTimer !== null) {
+      clearTimeoutFn(promptTimer);
+      promptTimer = null;
+    }
+  }
+
+  function stopPromptPump() {
+    if (promptPumpTimer) {
+      clearInterval(promptPumpTimer);
+      promptPumpTimer = null;
+    }
+  }
+
+  function startPromptPumpIfNeeded() {
+    if (promptPumpTimer || disposed || !promptVisible) return;
+    if (!native || typeof native.pumpMessages !== 'function') return;
+    if (!(promptPollIntervalMs > 0)) return;
+    promptPumpTimer = setInterval(() => {
+      safeCall('pumpMessages(persistPrompt)', () => native.pumpMessages());
+    }, promptPollIntervalMs);
+    if (typeof promptPumpTimer.unref === 'function') {
+      promptPumpTimer.unref();
+    }
+  }
+
+  function stopPersistRearm() {
+    persistRearmState = 'none';
+    if (persistRearmTimer) {
+      clearInterval(persistRearmTimer);
+      persistRearmTimer = null;
+    }
+  }
+
+  function pollPersistInterventionInternal() {
+    if (disposed || promptVisible || !hasPersistGroups() || safety?.isStopped?.()) {
+      stopPersistRearm();
+      return false;
+    }
+    if (persistRearmState === 'none') return false;
+    if (!safety || typeof safety.isUserBusy !== 'function') return false;
+
+    const busy = Boolean(safeCall('isUserBusy(persistRearm)', () => safety.isUserBusy())?.busy);
+    if (persistRearmState === 'wait_idle') {
+      if (!busy) {
+        persistRearmState = 'wait_busy';
+      }
+      return false;
+    }
+    if (persistRearmState === 'wait_busy') {
+      if (busy) {
+        stopPersistRearm();
+        showPersistPrompt();
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function armPersistRearm() {
+    stopPersistRearm();
+    if (disposed || !hasPersistGroups() || safety?.isStopped?.()) return;
+    const busy = Boolean(safeCall('isUserBusy(armRearm)', () => safety?.isUserBusy?.())?.busy);
+    persistRearmState = busy ? 'wait_idle' : 'wait_busy';
+    if (userInputPollIntervalMs > 0 && safety && typeof safety.isUserBusy === 'function') {
+      persistRearmTimer = setInterval(() => {
+        pollPersistInterventionInternal();
+      }, userInputPollIntervalMs);
+      if (typeof persistRearmTimer.unref === 'function') {
+        persistRearmTimer.unref();
+      }
+    }
+  }
+
+  function hidePersistPrompt() {
+    clearPromptTimer();
+    stopPromptPump();
+    promptVisible = false;
+    promptLayout = null;
+    if (promptHwnd && native && typeof native.hideOverlayWindow === 'function') {
+      safeCall('hideOverlayWindow(persistPrompt)', () => native.hideOverlayWindow(promptHwnd));
+      if (typeof native.pumpMessages === 'function') {
+        safeCall('pumpMessages', () => native.pumpMessages());
+      }
+    }
+  }
+
+  function showPersistPrompt() {
+    if (disposed || promptVisible || !hasPersistGroups() || safety?.isStopped?.()) {
+      return false;
+    }
+    stopPersistRearm();
+    const layout = computePersistPromptLayout(getWorkArea());
+    promptVisible = true;
+    promptLayout = layout;
+
+    if (native) {
+      const hwnd = ensurePromptWindow();
+      if (hwnd && typeof native.renderPersistPromptOverlay === 'function') {
+        safeCall('renderPersistPromptOverlay', () =>
+          native.renderPersistPromptOverlay(hwnd, {
+            x: layout.x,
+            y: layout.y,
+            width: layout.width,
+            height: layout.height,
+            title: layout.title,
+            buttons: layout.buttons,
+            onClick: ({ x, y }) => {
+              handlePersistPromptClickInternal(x, y);
+            },
+          })
+        );
+        if (typeof native.pumpMessages === 'function') {
+          safeCall('pumpMessages', () => native.pumpMessages());
+        }
+      }
+    }
+
+    clearPromptTimer();
+    const timer = setTimeoutFn(() => {
+      promptTimer = null;
+      if (disposed || !promptVisible) return;
+      handlePersistPromptActionInternal('keep', { reason: 'timeout' });
+    }, resolvedPromptTimeoutMs);
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    promptTimer = timer;
+    startPromptPumpIfNeeded();
+    return true;
+  }
+
+  function allocateSaveFilePaths(timestampStr) {
+    const dir = path.resolve(savesDir);
+    fs.mkdirSync(dir, { recursive: true });
+    let stem = timestampStr;
+    let suffix = 0;
+    while (
+      fs.existsSync(path.join(dir, `${stem}.png`)) ||
+      fs.existsSync(path.join(dir, `${stem}.json`))
+    ) {
+      suffix += 1;
+      stem = `${timestampStr}-${suffix}`;
+    }
+    return {
+      dir,
+      stem,
+      pngPath: path.join(dir, `${stem}.png`),
+      jsonPath: path.join(dir, `${stem}.json`),
+    };
+  }
+
+  function captureCroppedPngForShapes(targetShapes, cropRect) {
+    if (native && typeof native.captureBitmapBGRA === 'function') {
+      try {
+        const raw = native.captureBitmapBGRA({
+          x: cropRect.x,
+          y: cropRect.y,
+          width: cropRect.width,
+          height: cropRect.height,
+        });
+        if (raw && raw.width > 0 && raw.height > 0 && Buffer.isBuffer(raw.bgra)) {
+          return {
+            pngBuf: encodePngFromBgra(raw.width, raw.height, raw.bgra),
+            width: raw.width,
+            height: raw.height,
+            captureFallback: false,
+          };
+        }
+      } catch (err) {
+        logWarn(
+          `captureBitmapBGRA(draw:save) 失败，回退纯标注栅格化: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    const bgra = buildDrawPixelsBGRA({
+      bounds: cropRect,
+      shapes: targetShapes,
+    });
+    return {
+      pngBuf: encodePngFromBgra(cropRect.width, cropRect.height, bgra),
+      width: cropRect.width,
+      height: cropRect.height,
+      captureFallback: true,
+    };
+  }
+
+  function saveGroupsInternal(targetGroups, { source = 'api' } = {}) {
+    if (!Array.isArray(targetGroups) || targetGroups.length === 0) {
+      return {
+        statusCode: 404,
+        body: { ok: false, error: 'no_active_draw' },
+      };
+    }
+
+    const targetShapes = [];
+    const replayShapes = [];
+    const savedIds = [];
+    const groupsPayload = [];
+
+    for (const g of targetGroups) {
+      savedIds.push(g.id);
+      for (const s of g.shapes) {
+        targetShapes.push(s);
+      }
+      const groupReplay = Array.isArray(g.replayShapes) ? g.replayShapes : [];
+      for (const rs of groupReplay) {
+        replayShapes.push(rs);
+      }
+      groupsPayload.push({
+        id: g.id,
+        persist: Boolean(g.persist),
+        createdAt: new Date(g.createdAtMs).toISOString(),
+        shapes: groupReplay,
+      });
+    }
+
+    const cropRect = computeSaveCropBounds(targetShapes, { clipRect: getClipRect() });
+    if (!cropRect) {
+      return {
+        statusCode: 400,
+        body: { ok: false, error: '无法计算有效标注裁剪区域' },
+      };
+    }
+
+    const nowMs = nowFn();
+    const savedAtIso = new Date(nowMs).toISOString();
+    const timestamp = formatSaveTimestamp(nowMs);
+    const { pngPath, jsonPath } = allocateSaveFilePaths(timestamp);
+
+    const { pngBuf, width, height, captureFallback } = captureCroppedPngForShapes(
+      targetShapes,
+      cropRect
+    );
+
+    const jsonPayload = {
+      version: 1,
+      savedAt: savedAtIso,
+      ids: savedIds,
+      bounds: cropRect,
+      pngFile: path.basename(pngPath),
+      persist: targetGroups.some((g) => g.persist),
+      shapes: replayShapes,
+      groups: groupsPayload,
+    };
+
+    fs.writeFileSync(pngPath, pngBuf);
+    fs.writeFileSync(jsonPath, `${JSON.stringify(jsonPayload, null, 2)}\n`, 'utf8');
+
+    for (const g of targetGroups) {
+      g.saved = true;
+    }
+
+    safety?.logAction?.({
+      tool: 'draw:save',
+      source,
+      ids: savedIds,
+      pngPath,
+      jsonPath,
+      bounds: cropRect,
+      shapeCount: replayShapes.length,
+      ...(captureFallback ? { captureFallback: true } : {}),
+      result: 'ok',
+    });
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        id: savedIds.length === 1 ? savedIds[0] : null,
+        ids: savedIds,
+        pngPath,
+        jsonPath,
+        bounds: cropRect,
+        width,
+        height,
+        shapeCount: replayShapes.length,
+        savedAt: savedAtIso,
+        ...(captureFallback ? { captureFallback: true } : {}),
+      },
+    };
+  }
+
+  function handlePersistPromptActionInternal(action, { reason = 'user_click' } = {}) {
+    if (disposed) {
+      return { ok: false, error: 'draw overlay 已释放' };
+    }
+    if (action !== 'save' && action !== 'keep' && action !== 'discard') {
+      throw new DrawValidationError(`非法 persist 提示卡操作: "${String(action)}"`);
+    }
+
+    // 先隐藏提示卡，避免保存截图时把提示卡自身截入
+    hidePersistPrompt();
+
+    const persistList = getPersistGroups();
+    const persistIds = persistList.map((g) => g.id);
+
+    if (action === 'keep') {
+      armPersistRearm();
+      safety?.logAction?.({
+        tool: 'draw:persist_prompt',
+        action: 'keep',
+        reason,
+        ids: persistIds,
+        activePersistCount: persistList.length,
+        result: 'ok',
+      });
+      return {
+        ok: true,
+        action: 'keep',
+        reason,
+        ids: persistIds,
+        activePersistCount: persistList.length,
+      };
+    }
+
+    if (action === 'discard') {
+      stopPersistRearm();
+      for (const gid of persistIds) {
+        removeGroupInternal(gid);
+      }
+      syncOverlay();
+      safety?.logAction?.({
+        tool: 'draw:persist_prompt',
+        action: 'discard',
+        reason,
+        cleared: persistIds.length,
+        clearedIds: persistIds,
+        result: 'ok',
+      });
+      return {
+        ok: true,
+        action: 'discard',
+        reason,
+        cleared: persistIds.length,
+        clearedIds: persistIds,
+        activeCount: groups.size,
+      };
+    }
+
+    // action === 'save'
+    let saveRes;
+    try {
+      saveRes = saveGroupsInternal(persistList, { source: 'prompt' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logWarn(`persist 提示卡保存失败（保留标注防止丢失）: ${msg}`);
+      armPersistRearm();
+      safety?.logAction?.({
+        tool: 'draw:persist_prompt',
+        action: 'save',
+        reason,
+        ids: persistIds,
+        result: 'error',
+        error: msg,
+      });
+      return { ok: false, action: 'save', error: msg };
+    }
+
+    if (saveRes.statusCode >= 200 && saveRes.statusCode < 300) {
+      stopPersistRearm();
+      for (const gid of persistIds) {
+        removeGroupInternal(gid);
+      }
+      syncOverlay();
+      safety?.logAction?.({
+        tool: 'draw:persist_prompt',
+        action: 'save',
+        reason,
+        ids: persistIds,
+        pngPath: saveRes.body.pngPath,
+        jsonPath: saveRes.body.jsonPath,
+        result: 'ok',
+      });
+      return {
+        ok: true,
+        action: 'save',
+        reason,
+        saved: saveRes.body,
+        clearedIds: persistIds,
+        activeCount: groups.size,
+      };
+    }
+
+    armPersistRearm();
+    return {
+      ok: false,
+      action: 'save',
+      reason,
+      error: saveRes.body?.error ?? '保存失败',
+    };
+  }
+
+  function handlePersistPromptClickInternal(localX, localY) {
+    if (!promptVisible || !promptLayout) {
+      return { hit: false, button: null, result: null };
+    }
+    const btn = hitTestPersistPromptButton(promptLayout, localX, localY);
+    if (!btn) {
+      return { hit: false, button: null, result: null };
+    }
+    const result = handlePersistPromptActionInternal(btn.id, { reason: 'user_click' });
+    return { hit: true, button: btn, result };
   }
 
   function collectAllShapes() {
@@ -2146,7 +2810,7 @@ export function createDrawManager({
   }
 
   function scheduleGroupTtlTimer(entry) {
-    if (disposed || groups.get(entry.id) !== entry) return;
+    if (disposed || entry.persist || groups.get(entry.id) !== entry) return;
     if (entry.timer !== null) {
       clearTimeoutFn(entry.timer);
       entry.timer = null;
@@ -2171,7 +2835,9 @@ export function createDrawManager({
       entry.animating = false;
       entry.animElapsedMs = entry.animateMs;
       syncOverlay();
-      scheduleGroupTtlTimer(entry);
+      if (!entry.persist) {
+        scheduleGroupTtlTimer(entry);
+      }
       return;
     }
     let delay = Math.min(frameIntervalMs, remaining);
@@ -2195,7 +2861,9 @@ export function createDrawManager({
         entry.animating = false;
         entry.animElapsedMs = entry.animateMs;
         syncOverlay();
-        scheduleGroupTtlTimer(entry);
+        if (!entry.persist) {
+          scheduleGroupTtlTimer(entry);
+        }
       } else {
         syncOverlay();
         scheduleGroupAnimationFrame(entry);
@@ -2207,13 +2875,24 @@ export function createDrawManager({
     entry.animTimer = animTimer;
   }
 
-  function clearInternal({ id = null, reason = 'api_clear', log = true } = {}) {
+  function pickEvictionCandidateId() {
+    for (const [gid, g] of groups.entries()) {
+      if (!g.persist) return gid;
+    }
+    return groups.keys().next().value;
+  }
+
+  function clearInternal({ id = null, reason = 'api_clear', log = true, includePersist = true } = {}) {
     if (id !== null && id !== undefined) {
       if (typeof id !== 'string' || !id.trim()) {
         throw new DrawValidationError('id 必须为非空字符串');
       }
       const targetId = id.trim();
       const existed = removeGroupInternal(targetId);
+      if (!hasPersistGroups()) {
+        hidePersistPrompt();
+        stopPersistRearm();
+      }
       syncOverlay();
       if (log) {
         safety?.logAction?.({
@@ -2232,10 +2911,38 @@ export function createDrawManager({
       };
     }
 
-    const clearedIds = Array.from(groups.keys());
-    for (const gid of clearedIds) {
-      removeGroupInternal(gid);
+    if (includePersist) {
+      const unsavedPersistIds = [];
+      for (const g of groups.values()) {
+        if (g.persist && !g.saved) {
+          unsavedPersistIds.push(g.id);
+        }
+      }
+      if (isEmergencyStopReason(reason) && unsavedPersistIds.length > 0) {
+        safety?.logAction?.({
+          tool: 'draw:persist_unsaved_on_stop',
+          reason,
+          unsavedCount: unsavedPersistIds.length,
+          unsavedIds: unsavedPersistIds,
+          result: 'cleared_unsaved',
+        });
+      }
+      hidePersistPrompt();
+      stopPersistRearm();
     }
+
+    const clearedIds = [];
+    for (const [gid, g] of Array.from(groups.entries())) {
+      if (!includePersist && g.persist) continue;
+      removeGroupInternal(gid);
+      clearedIds.push(gid);
+    }
+
+    if (!hasPersistGroups()) {
+      hidePersistPrompt();
+      stopPersistRearm();
+    }
+
     syncOverlay();
     if (log && (clearedIds.length > 0 || reason === 'api_clear')) {
       safety?.logAction?.({
@@ -2250,19 +2957,39 @@ export function createDrawManager({
       ok: true,
       cleared: clearedIds.length,
       clearedIds,
-      activeCount: 0,
+      activeCount: groups.size,
     };
   }
 
-  // 与 indicator 状态机接线：yielding（用户介入退让）和 stopped（急停）自动清标注
+  // 与 indicator 状态机接线：
+  // - yielding（用户介入退让）：普通标注全清；若有 persist 标注则保留在桌面并弹右下角提示卡
+  // - stopped（急停）：全清含 persist，并记录未保存 persist 日志
   if (indicator && typeof indicator.onStateChange === 'function') {
     unsubscribeIndicator = indicator.onStateChange((nextState) => {
-      if (nextState === 'yielding' || nextState === 'stopped') {
+      if (nextState === 'yielding') {
+        const hadPersist = hasPersistGroups();
         if (groups.size > 0) {
-          clearInternal({ reason: nextState, log: true });
+          clearInternal({ reason: 'yielding', log: true, includePersist: false });
         } else {
           hideDrawWindow();
         }
+        if (hadPersist && hasPersistGroups()) {
+          showPersistPrompt();
+        }
+      } else if (nextState === 'stopped') {
+        if (groups.size > 0) {
+          clearInternal({ reason: 'stopped', log: true, includePersist: true });
+        } else {
+          hidePersistPrompt();
+          stopPersistRearm();
+          hideDrawWindow();
+        }
+      } else if (
+        nextState === 'acting' ||
+        nextState === 'idle-keep' ||
+        nextState === 'approval'
+      ) {
+        stopPersistRearm();
       }
     });
   }
@@ -2271,7 +2998,7 @@ export function createDrawManager({
   }
   if (safety && typeof safety.setDrawManager === 'function') {
     safety.setDrawManager({
-      clear: (opts) => clearInternal(opts),
+      clear: (opts) => clearInternal({ ...opts, includePersist: true }),
     });
   }
 
@@ -2316,6 +3043,11 @@ export function createDrawManager({
         };
       }
 
+      if (promptVisible) {
+        hidePersistPrompt();
+      }
+      stopPersistRearm();
+
       const id = validated.id ?? `drw_${crypto.randomBytes(6).toString('hex')}`;
       const evictedIds = [];
 
@@ -2324,9 +3056,9 @@ export function createDrawManager({
         removeGroupInternal(id);
       }
 
-      // 超出上限淘汰最旧组（Map 首项）
+      // 超出上限优先淘汰最旧非 persist 组，否则淘汰最旧组
       while (groups.size >= groupLimit) {
-        const oldestId = groups.keys().next().value;
+        const oldestId = pickEvictionCandidateId();
         if (oldestId === undefined) break;
         removeGroupInternal(oldestId);
         evictedIds.push(oldestId);
@@ -2334,12 +3066,17 @@ export function createDrawManager({
 
       const createdAtMs = nowFn();
       const groupAnimateMs = validated.animateMs ?? 0;
-      // ttlMs 从动画完成后起算（总驻留时长 = animateMs + ttlMs）
-      const expiresAtMs = createdAtMs + groupAnimateMs + validated.ttlMs;
+      const isPersist = validated.persist === true;
+      // 非 persist 时 ttlMs 从动画完成后起算；persist 时不随 ttl 消失
+      const effectiveTtlMs = isPersist ? null : validated.ttlMs;
+      const expiresAtMs = isPersist ? null : createdAtMs + groupAnimateMs + validated.ttlMs;
       const entry = {
         id,
+        persist: isPersist,
+        saved: false,
         shapes: validated.shapes,
-        ttlMs: validated.ttlMs,
+        replayShapes: validated.replayShapes,
+        ttlMs: effectiveTtlMs,
         animateMs: groupAnimateMs,
         createdAtMs,
         expiresAtMs,
@@ -2352,7 +3089,7 @@ export function createDrawManager({
       groups.set(id, entry);
       if (entry.animating) {
         scheduleGroupAnimationFrame(entry);
-      } else {
+      } else if (!entry.persist) {
         scheduleGroupTtlTimer(entry);
       }
 
@@ -2417,7 +3154,8 @@ export function createDrawManager({
       safety?.logAction?.({
         tool: 'draw',
         id,
-        ttlMs: validated.ttlMs,
+        persist: isPersist,
+        ttlMs: effectiveTtlMs,
         ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
         shapeCount: validated.shapes.length,
         shapes: validated.shapes.map(summarizeDrawShape),
@@ -2431,9 +3169,10 @@ export function createDrawManager({
         body: {
           ok: true,
           id,
-          ttlMs: validated.ttlMs,
+          persist: isPersist,
+          ttlMs: effectiveTtlMs,
           ...(groupAnimateMs > 0 ? { animateMs: groupAnimateMs } : {}),
-          expiresAt: new Date(expiresAtMs).toISOString(),
+          expiresAt: expiresAtMs !== null ? new Date(expiresAtMs).toISOString() : null,
           shapeCount: validated.shapes.length,
           activeCount: groups.size,
           evictedIds,
@@ -2442,18 +3181,71 @@ export function createDrawManager({
       };
     },
 
+    save(body = {}, { source = 'api' } = {}) {
+      if (disposed) {
+        return { statusCode: 500, body: { ok: false, error: 'draw overlay 已释放' } };
+      }
+      if (body !== null && body !== undefined && (typeof body !== 'object' || Array.isArray(body))) {
+        throw new DrawValidationError('请求体必须为 JSON 对象');
+      }
+      const rawId = body?.id;
+      if (rawId !== undefined && rawId !== null) {
+        if (typeof rawId !== 'string' || !rawId.trim()) {
+          throw new DrawValidationError('id 必须为非空字符串');
+        }
+        const targetId = rawId.trim();
+        const group = groups.get(targetId);
+        if (!group) {
+          return {
+            statusCode: 404,
+            body: { ok: false, error: 'draw_not_found', id: targetId },
+          };
+        }
+        return saveGroupsInternal([group], { source });
+      }
+
+      const persistList = getPersistGroups();
+      const targets = persistList.length > 0 ? persistList : Array.from(groups.values());
+      return saveGroupsInternal(targets, { source });
+    },
+
     clear(body = {}, { reason = 'api_clear' } = {}) {
       if (body !== null && body !== undefined && (typeof body !== 'object' || Array.isArray(body))) {
         throw new DrawValidationError('请求体必须为 JSON 对象');
       }
       const id = body?.id;
-      const res = clearInternal({ id, reason, log: true });
+      const res = clearInternal({ id, reason, log: true, includePersist: true });
       return { statusCode: 200, body: res };
+    },
+
+    getPersistPromptState() {
+      return {
+        visible: promptVisible,
+        layout: promptLayout,
+        groupIds: getPersistGroups().map((g) => g.id),
+        timeoutMs: resolvedPromptTimeoutMs,
+        timerActive: promptTimer !== null,
+        rearmState: persistRearmState,
+      };
+    },
+
+    handlePersistPromptAction(action, opts = {}) {
+      return handlePersistPromptActionInternal(action, opts);
+    },
+
+    handlePersistPromptClick(localX, localY) {
+      return handlePersistPromptClickInternal(localX, localY);
+    },
+
+    pollPersistInterventionNow() {
+      return pollPersistInterventionInternal();
     },
 
     getActiveGroups() {
       return Array.from(groups.values()).map((g) => ({
         id: g.id,
+        persist: g.persist,
+        saved: g.saved,
         ttlMs: g.ttlMs,
         animateMs: g.animateMs,
         animating: g.animating,
@@ -2470,6 +3262,11 @@ export function createDrawManager({
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearPromptTimer();
+      stopPromptPump();
+      stopPersistRearm();
+      promptVisible = false;
+      promptLayout = null;
       if (typeof unsubscribeIndicator === 'function') {
         unsubscribeIndicator();
         unsubscribeIndicator = null;
@@ -2489,6 +3286,13 @@ export function createDrawManager({
         group.animating = false;
       }
       groups.clear();
+      if (promptHwnd && native && typeof native.destroyOverlayWindow === 'function') {
+        const hwnd = promptHwnd;
+        promptHwnd = 0;
+        safeCall('destroyOverlayWindow(persistPrompt)', () => native.destroyOverlayWindow(hwnd));
+      } else {
+        promptHwnd = 0;
+      }
       if (drawHwnd && native && typeof native.destroyOverlayWindow === 'function') {
         const hwnd = drawHwnd;
         drawHwnd = 0;

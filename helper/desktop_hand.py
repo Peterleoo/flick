@@ -481,9 +481,12 @@ class DesktopHandClient:
         fill=None,
         stroke=None,
         animate_ms=None,
+        persist=None,
     ):
         """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
 
+        persist=True 时常驻保留：不随 ttlMs 消失、用户介入退让不清除并在右下角弹可点击保存提示卡，
+        Esc 急停仍全清。
         rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
         path 铅笔原语支持 points（[{x, y}, ...]，上限 2000 点）、smooth（默认 True，Catmull-Rom 拟合）、
         strokeWidth、color 与 animateMs（可选，约 30fps 逐帧沿路径生长；ttl_ms 从动画完成后起算）。
@@ -491,6 +494,8 @@ class DesktopHandClient:
         body = {"shapes": shapes}
         if id is not None:
             body["id"] = id
+        if persist is not None:
+            body["persist"] = bool(persist)
         if ttl_ms is not None:
             body["ttlMs"] = ttl_ms
         if color is not None:
@@ -509,6 +514,11 @@ class DesktopHandClient:
         """清除屏幕标注：传 id 仅清该组，省略则清全部。"""
         body = {} if id is None else {"id": id}
         return self._request("POST", "/v1/draw/clear", body)
+
+    def save_draw(self, id=None):
+        """调用 POST /v1/draw/save 保存标注区域裁剪 PNG 与可回放 shapes JSON 到 F:\\flick\\saves\\（按 id 或当前 persist）。"""
+        body = {} if id is None else {"id": id}
+        return self._request("POST", "/v1/draw/save", body)
 
     def measure_draw(self, text, font_size=None):
         """调用 POST /v1/draw/measure 测量标注文字实际像素宽高（与渲染同 GDI 路径）。"""
@@ -643,6 +653,7 @@ def draw(
     fill=None,
     stroke=None,
     animate_ms=None,
+    persist=None,
     *,
     base_url=None,
     token=None,
@@ -652,6 +663,8 @@ def draw(
 ):
     """在屏幕上绘制透明 click-through 标注（屏幕绝对坐标，默认蓝色，默认 TTL 5000ms，上限 60000ms）。
 
+    persist=True 时常驻保留：不随 ttlMs 消失、用户介入退让不清除并在右下角弹可点击保存提示卡，
+    Esc 急停仍全清。
     rect / circle / ellipse 支持 fill（实心填充色）与 stroke（描边色，兼容 color），可单独或同时指定。
     path 铅笔原语支持 points（[{x, y}, ...]，上限 2000 点）、smooth（默认 True，Catmull-Rom 拟合）、
     strokeWidth、color 与 animateMs（可选，约 30fps 逐帧沿路径生长；ttl_ms 从动画完成后起算）。
@@ -671,6 +684,7 @@ def draw(
         fill=fill,
         stroke=stroke,
         animate_ms=animate_ms,
+        persist=persist,
     )
 
 
@@ -691,6 +705,25 @@ def clear_draw(
         timeout=timeout,
         controller=controller,
     ).clear_draw(id=id)
+
+
+def save_draw(
+    id=None,
+    *,
+    base_url=None,
+    token=None,
+    token_file=None,
+    timeout=DEFAULT_TIMEOUT,
+    controller=None,
+):
+    """调用 POST /v1/draw/save 保存标注区域裁剪 PNG 与可回放 shapes JSON 到 F:\\flick\\saves\\（按 id 或当前 persist）。"""
+    return DesktopHandClient(
+        base_url=base_url,
+        token=token,
+        token_file=token_file,
+        timeout=timeout,
+        controller=controller,
+    ).save_draw(id=id)
 
 
 def measure_draw(

@@ -302,6 +302,16 @@ export function createDaemonServer({
         return;
       }
 
+      if (method === 'POST' && pathname === '/v1/draw/save') {
+        if (!drawManager) {
+          throw new HttpError(501, '标注 overlay 未启用');
+        }
+        const body = await readJsonBody(req);
+        const result = await drawManager.save(body, { source: 'api' });
+        sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
       if (method === 'POST' && pathname === '/v1/stop') {
         const body = await readJsonBody(req);
         const clear = body.clear === undefined ? true : Boolean(body.clear);

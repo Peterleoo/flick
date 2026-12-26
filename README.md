@@ -17,7 +17,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`、`/v1/draw/measure`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
+API：`GET /v1/status`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`（支持 `persist`）、`/v1/draw/measure`、`/v1/draw/save`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
 
 ## 安装
 
@@ -77,9 +77,17 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - 每组标注带 `id`（省略自动生成，同 `id` 覆盖并重置计时）与 `ttlMs`（默认 `5000` ms，上限 `60000` ms），到期自动消失；
   - `POST /v1/draw/clear` 支持按 `id` 清除单组，或不传 `id` 清空全部标注；
   - **同时最多保留 20 组标注，超限时自动淘汰最旧的一组**（响应 `evictedIds` 返回被淘汰的 ID）。
+- **常驻保留（`persist: true`）与用户介入保存提示**：
+  - `POST /v1/draw`（及 MCP `flick_draw`、Python helper `draw(..., persist=True)`）支持 `persist: true`：**不随 `ttlMs` 自动消失**，且用户介入退让（`yielding`）时不自动清除（普通 `persist: false` 标注仍维持退让全隐）；
+  - 当存在 `persist` 标注且用户介入时，右下角弹出可点击小提示卡（`WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，**非 click-through、不抢焦点**）：`「保留这幅标注？[保存][保留在桌面][丢弃]」`：
+    - **[保存]**：将标注区域裁剪截图 PNG + 可回放 `shapes` JSON 存入 `F:\flick\saves\`（时间戳命名，如 `20261226-093045-123.png` 与 `20261226-093045-123.json`，JSON 中的 `shapes` 可直接回传 `/v1/draw` 回放），保存成功后清除桌面标注；
+    - **[保留在桌面]**：继续显示在桌面，用户停手后下次介入再询问；
+    - **[丢弃]**：立即清除标注；
+    - **15 秒超时**：未点击时默认执行「保留在桌面」（继续显示、下次介入再问）。
+  - **主动保存接口（`POST /v1/draw/save`）**：支持按 `id` 保存指定标注组（省略 `id` 时保存当前 `persist`/活动标注），输出 PNG 与可回放 `shapes` JSON 至 `F:\flick\saves\` 并保留桌面显示（MCP 对应 `flick_draw` `op: "save"`，Python helper 对应 `save_draw(id=...)`）。
 - **退让、急停与审计脱敏**：
-  - 用户介入退让（`yielding`）时，屏幕标注与四周框、圆环、控制者名牌一起全部消失；
-  - 按物理 `Esc` 急停或调用 `/v1/stop` 时立即清除全部标注；
+  - 用户介入退让（`yielding`）时，普通标注与四周框、圆环、控制者名牌一起全部消失；`persist: true` 标注保留并弹出右下角保存提示卡；
+  - 按物理 `Esc` 急停、全局热键或调用 `/v1/stop` 时立即**全清含 `persist` 标注**并关闭提示卡；若急停前存在未保存的 `persist` 标注，动作日志会额外记录一条 `draw:persist_unsaved_on_stop`；
   - 身份头 `X-Flick-Controller` 照常透传；动作日志**只记录图形类型、坐标与 `text` 文字长度，绝不记录原文**。
 - **用法示例**：
   - MCP（`flick_draw`）：
@@ -109,7 +117,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
       ]
     }
     ```
-    清除单组或全部：`{ "op": "clear", "id": "hint_submit" }` 或 `{ "op": "clear" }`。
+    清除单组或全部：`{ "op": "clear", "id": "hint_submit" }` 或 `{ "op": "clear" }`；常驻标注加 `"persist": true`，按 `id` 保存：`{ "op": "save", "id": "hint_submit" }`。
   - Python helper（`helper/desktop_hand.py`）：
     ```python
     import desktop_hand as dh
@@ -143,6 +151,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
         id="hint_submit",
         ttl_ms=8000,
     )
+    dh.save_draw(id="hint_submit")  # 或 dh.save_draw() 保存当前 persist 标注
     dh.clear_draw(id="hint_submit")  # 或 dh.clear_draw() 清空全部
     ```
   - HTTP API（curl）：
@@ -150,7 +159,12 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
     curl -sS -X POST http://127.0.0.1:17891/v1/draw \
       -H "Authorization: Bearer $FLICK_TOKEN" \
       -H "Content-Type: application/json" \
-      -d '{"id":"demo","ttlMs":5000,"shapes":[{"type":"rect","x":100,"y":100,"width":200,"height":80,"fill":"rgba(37,99,235,0.3)","stroke":"#2563eb"}]}'
+      -d '{"id":"demo","persist":true,"shapes":[{"type":"rect","x":100,"y":100,"width":200,"height":80,"fill":"rgba(37,99,235,0.3)","stroke":"#2563eb"}]}'
+
+    curl -sS -X POST http://127.0.0.1:17891/v1/draw/save \
+      -H "Authorization: Bearer $FLICK_TOKEN" \
+      -H "Content-Type: application/json" \
+      -d '{"id":"demo"}'
 
     curl -sS -X POST http://127.0.0.1:17891/v1/draw/clear \
       -H "Authorization: Bearer $FLICK_TOKEN" \

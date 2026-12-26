@@ -1,16 +1,25 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDrawPixelsBGRA,
   computeDrawBounds,
+  computePersistPromptLayout,
+  computeSaveCropBounds,
   createDrawManager,
   DEFAULT_DRAW_ALPHA,
   DEFAULT_DRAW_COLOR_RGB,
+  DEFAULT_DRAW_SAVES_DIR,
   DEFAULT_DRAW_TTL_MS,
+  DEFAULT_PERSIST_PROMPT_TIMEOUT_MS,
   DEFAULT_RECT_LABEL_PADDING,
   DRAW_ANIMATE_FRAME_MS,
   DrawValidationError,
   fitCatmullRomPath,
+  formatSaveTimestamp,
+  hitTestPersistPromptButton,
   MAX_DRAW_ANIMATE_MS,
   MAX_DRAW_GROUPS,
   MAX_DRAW_TTL_MS,
@@ -20,11 +29,18 @@ import {
   measureFallbackDrawText,
   normalizeDrawShape,
   parseDrawColor,
+  PERSIST_PROMPT_ACTIONS,
+  PERSIST_PROMPT_TITLE,
   slicePathByProgress,
   summarizeDrawShape,
   validateDrawRequest,
 } from '../src/draw.mjs';
-import { createIndicator, OVERLAY_EX_STYLE } from '../src/indicator.mjs';
+import {
+  createIndicator,
+  INTERACTIVE_OVERLAY_EX_STYLE,
+  OVERLAY_EX_STYLE,
+  WS_EX,
+} from '../src/indicator.mjs';
 import { SafetyManager, VK_ESCAPE } from '../src/safety.mjs';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
 
@@ -137,6 +153,26 @@ function createDrawNativeStub({ throwOn = new Set() } = {}) {
       calls.push({ op: 'renderBannerOverlay', hwnd, opts });
       maybeThrow('renderBannerOverlay');
       return true;
+    },
+    renderPersistPromptOverlay(hwnd, opts) {
+      calls.push({ op: 'renderPersistPromptOverlay', hwnd, opts });
+      maybeThrow('renderPersistPromptOverlay');
+      return true;
+    },
+    captureBitmapBGRA({ x, y, width, height }) {
+      calls.push({ op: 'captureBitmapBGRA', x, y, width, height });
+      maybeThrow('captureBitmapBGRA');
+      const w = Math.floor(width);
+      const h = Math.floor(height);
+      const bgra = Buffer.alloc(w * h * 4);
+      // 填充可识别的背景像素（BGR = 40, 80, 120, A = 255）
+      for (let i = 0; i < w * h; i++) {
+        bgra[i * 4] = 40;
+        bgra[i * 4 + 1] = 80;
+        bgra[i * 4 + 2] = 120;
+        bgra[i * 4 + 3] = 255;
+      }
+      return { width: w, height: h, bgra };
     },
     renderDrawOverlay(hwnd, opts) {
       const pixels = typeof opts.renderPixels === 'function' ? opts.renderPixels(null) : opts.pixels;
@@ -1978,5 +2014,581 @@ test('path 逐帧动画（animateMs）：约 30fps 帧递增、TTL 从动画完�
     assert.equal(realDm.activeCount(), 0, 'animateMs + ttlMs 后应自动消失');
   } finally {
     realDm.dispose();
+  }
+});
+
+test('persist=true：不随 TTL 消失（含动画完成不消失与参数校验）', async () => {
+  assert.equal(DEFAULT_PERSIST_PROMPT_TIMEOUT_MS, 15000);
+  assert.equal(DEFAULT_DRAW_SAVES_DIR, 'F:\\flick\\saves');
+  assert.equal(PERSIST_PROMPT_TITLE, '保留这幅标注？');
+  assert.deepEqual(
+    PERSIST_PROMPT_ACTIONS.map((a) => `${a.id}:${a.label}`),
+    ['save:保存', 'keep:保留在桌面', 'discard:丢弃']
+  );
+
+  // 非布尔 persist 校验报错
+  assert.throws(
+    () =>
+      validateDrawRequest({
+        persist: 'true',
+        shapes: [{ type: 'rect', x: 10, y: 10, width: 20, height: 20 }],
+      }),
+    DrawValidationError
+  );
+
+  // 1. fake timers：persist=true 即使传短 ttlMs 也不安排过期定时器
+  const timers = createFakeTimers();
+  const { native } = createDrawNativeStub();
+  let now = 1_766_741_000_000;
+  const dm = createDrawManager({
+    native,
+    promptPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    nowFn: () => now,
+  });
+
+  try {
+    const res = dm.draw({
+      id: 'persist_1',
+      persist: true,
+      ttlMs: 100,
+      shapes: [{ type: 'rect', x: 100, y: 100, width: 120, height: 60 }],
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.persist, true);
+    assert.equal(res.body.ttlMs, null);
+    assert.equal(res.body.expiresAt, null);
+    assert.equal(timers.pendingCount(), 0, 'persist=true 不应注册 TTL 定时器');
+
+    // 同时画一条普通标注（ttlMs=500），普通标注过期后 persist 仍保留
+    dm.draw({
+      id: 'normal_1',
+      ttlMs: 500,
+      shapes: [{ type: 'circle', cx: 300, cy: 200, r: 20 }],
+    });
+    assert.equal(dm.activeCount(), 2);
+    assert.equal(timers.pendingCount(), 1);
+    assert.equal(timers.fireOldest(), true);
+    assert.equal(dm.activeCount(), 1);
+    assert.equal(dm.getActiveGroups()[0].id, 'persist_1');
+    assert.equal(dm.getActiveGroups()[0].persist, true);
+
+    // persist + animateMs：动画播完后不启动 TTL 定时器，持续保留
+    dm.draw({
+      id: 'persist_anim',
+      persist: true,
+      ttlMs: 200,
+      shapes: [
+        {
+          type: 'path',
+          points: [
+            { x: 50, y: 50 },
+            { x: 200, y: 120 },
+          ],
+          animateMs: 90,
+        },
+      ],
+    });
+    assert.equal(dm.getActiveGroups().find((g) => g.id === 'persist_anim').animating, true);
+    let safetySteps = 20;
+    while (timers.pendingCount() > 0 && safetySteps-- > 0) {
+      const next = timers.tasks.values().next().value;
+      now += next.delay;
+      timers.fireById(next.id);
+    }
+    const animGroup = dm.getActiveGroups().find((g) => g.id === 'persist_anim');
+    assert.ok(animGroup, 'persist 动画播完后仍应保留在桌面');
+    assert.equal(animGroup.animating, false);
+    assert.equal(timers.pendingCount(), 0, 'persist 动画完成后不得注册 TTL 定时器');
+  } finally {
+    dm.dispose();
+  }
+
+  // 2. 真实定时器短等待：普通标注消失，persist 标注持续存在
+  const { native: realNative } = createDrawNativeStub();
+  const realDm = createDrawManager({
+    native: realNative,
+    promptPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+  });
+  try {
+    realDm.draw({
+      id: 'real_persist',
+      persist: true,
+      ttlMs: 30,
+      shapes: [{ type: 'rect', x: 20, y: 20, width: 50, height: 50 }],
+    });
+    realDm.draw({
+      id: 'real_normal',
+      ttlMs: 30,
+      shapes: [{ type: 'rect', x: 100, y: 20, width: 50, height: 50 }],
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepEqual(
+      realDm.getActiveGroups().map((g) => g.id),
+      ['real_persist']
+    );
+  } finally {
+    realDm.dispose();
+  }
+});
+
+test('persist 介入弹卡（非 click-through、不抢焦点）、普通标注退让全隐与三按钮动作（保存/保留在桌面/丢弃）', async () => {
+  // 校验可交互窗口样式：分层 + 置顶 + 工具窗 + 不抢焦点，且严格不含 WS_EX.TRANSPARENT（非 click-through）
+  assert.equal(
+    INTERACTIVE_OVERLAY_EX_STYLE,
+    WS_EX.LAYERED | WS_EX.TOPMOST | WS_EX.TOOLWINDOW | WS_EX.NOACTIVATE
+  );
+  assert.equal((INTERACTIVE_OVERLAY_EX_STYLE & WS_EX.TRANSPARENT) === 0, true);
+  assert.equal((INTERACTIVE_OVERLAY_EX_STYLE & WS_EX.NOACTIVATE) !== 0, true);
+
+  // 纯函数布局与按钮命中测试
+  const testLayout = computePersistPromptLayout({ x: 0, y: 0, width: 1920, height: 1040 });
+  assert.equal(testLayout.title, '保留这幅标注？');
+  assert.equal(testLayout.exStyle, INTERACTIVE_OVERLAY_EX_STYLE);
+  assert.equal(testLayout.x + testLayout.width, 1920 - 16);
+  assert.equal(testLayout.y + testLayout.height, 1040 - 16);
+  assert.equal(testLayout.buttons.length, 3);
+  for (const b of testLayout.buttons) {
+    assert.equal(
+      hitTestPersistPromptButton(testLayout, b.x + Math.floor(b.width / 2), b.y + Math.floor(b.height / 2))?.id,
+      b.id
+    );
+  }
+  assert.equal(hitTestPersistPromptButton(testLayout, 2, 2), null);
+
+  const tmpSavesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flick-draw-saves-'));
+  const token = 'persist-e2e-token-0123456789abcdef';
+  const logs = [];
+  let tick = 50000;
+  let lastInput = 1000;
+  let now = Date.UTC(2026, 11, 26, 9, 30, 45, 123);
+  const timers = createFakeTimers();
+
+  const { native: uiNative, calls } = createDrawNativeStub();
+  const native = {
+    ...uiNative,
+    getTickCount: () => tick,
+    getLastInputTime: () => lastInput,
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  const safety = new SafetyManager({
+    native,
+    indicator,
+    logSink: (entry) => logs.push(entry),
+    syntheticGraceMs: 400,
+    userIdleThresholdMs: 1500,
+  });
+  const drawManager = createDrawManager({
+    native,
+    indicator,
+    safety,
+    savesDir: tmpSavesDir,
+    promptTimeoutMs: 15000,
+    promptPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+    nowFn: () => now,
+  });
+  const server = createDaemonServer({ token, safety, drawManager, indicator });
+  const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+    'X-Flick-Controller': 'muse',
+  };
+
+  try {
+    // 1. 同时画普通标注与 persist 标注
+    const secretLabel = '解题步骤秘密内容XYZ';
+    drawManager.draw({
+      id: 'ephemeral_1',
+      ttlMs: 10000,
+      shapes: [{ type: 'rect', x: 50, y: 50, width: 80, height: 40 }],
+    });
+    drawManager.draw({
+      id: 'keep_me_1',
+      persist: true,
+      color: '#ef4444',
+      strokeWidth: 4,
+      shapes: [
+        { type: 'rect', x: 200, y: 180, width: 220, height: 110, fill: 'rgba(239,68,68,0.2)' },
+        { type: 'text', x: 210, y: 150, text: secretLabel, fontSize: 18 },
+      ],
+    });
+    assert.equal(drawManager.activeCount(), 2);
+
+    // 2. 用户介入退让 -> 普通标注被清，persist 标注保留，右下角弹可点击提示卡
+    tick = 52000;
+    lastInput = 51950;
+    assert.equal(indicator.pollUserInputNow(), true);
+    assert.equal(indicator.getState().state, 'yielding');
+    assert.deepEqual(
+      drawManager.getActiveGroups().map((g) => g.id),
+      ['keep_me_1'],
+      '退让时普通标注必须清除，persist 标注必须保留'
+    );
+
+    const promptState = drawManager.getPersistPromptState();
+    assert.equal(promptState.visible, true, '有 persist 标注时介入必须弹出提示卡');
+    assert.equal(promptState.timerActive, true, '提示卡必须启动 15 秒超时计时器');
+    assert.equal(promptState.timeoutMs, 15000);
+    assert.equal(promptState.layout.title, '保留这幅标注？');
+
+    // 验证提示卡窗口创建为非 click-through、不抢焦点
+    const promptCreate = calls.find(
+      (c) => c.op === 'createOverlayWindow' && c.opts.exStyle === INTERACTIVE_OVERLAY_EX_STYLE
+    );
+    assert.ok(promptCreate, '提示卡必须使用 INTERACTIVE_OVERLAY_EX_STYLE 创建');
+    assert.equal(promptCreate.opts.clickable, true);
+    const promptRender = calls.filter((c) => c.op === 'renderPersistPromptOverlay').slice(-1)[0];
+    assert.ok(promptRender);
+    assert.equal(typeof promptRender.opts.onClick, 'function');
+
+    // 3. 按钮二：[保留在桌面] -> 隐藏提示卡、继续显示标注、当前仍忙时不重复弹，空闲后下次介入再问
+    const keepBtn = promptState.layout.buttons.find((b) => b.id === 'keep');
+    promptRender.opts.onClick({
+      x: keepBtn.x + 10,
+      y: keepBtn.y + 10,
+    });
+    assert.equal(drawManager.getPersistPromptState().visible, false);
+    assert.equal(drawManager.getPersistPromptState().timerActive, false);
+    assert.equal(drawManager.activeCount(), 1, '保留在桌面必须继续保留 persist 标注');
+    assert.equal(drawManager.getPersistPromptState().rearmState, 'wait_idle');
+
+    // 用户仍在操作中 -> 不应立刻重复弹窗
+    tick = 52400;
+    lastInput = 52350;
+    assert.equal(drawManager.pollPersistInterventionNow(), false);
+    assert.equal(drawManager.getPersistPromptState().visible, false);
+
+    // 用户停手达到空闲阈值 -> 进入 wait_busy，不弹窗
+    tick = 55000; // idleMs = 2650 >= 1500
+    assert.equal(drawManager.pollPersistInterventionNow(), false);
+    assert.equal(drawManager.getPersistPromptState().rearmState, 'wait_busy');
+    assert.equal(drawManager.getPersistPromptState().visible, false);
+
+    // 下次用户再次介入 -> 再次弹出提示卡！
+    tick = 57000;
+    lastInput = 56960;
+    assert.equal(drawManager.pollPersistInterventionNow(), true);
+    assert.equal(drawManager.getPersistPromptState().visible, true, '保留在桌面后下次介入必须再问');
+
+    // 4. 按钮一：[保存] -> 先藏提示卡再裁剪截屏存 PNG + 可回放 shapes JSON，并清桌面
+    const promptRender2 = calls.filter((c) => c.op === 'renderPersistPromptOverlay').slice(-1)[0];
+    const saveBtn = drawManager.getPersistPromptState().layout.buttons.find((b) => b.id === 'save');
+    const callsIdxBeforeSave = calls.length;
+    promptRender2.opts.onClick({
+      x: saveBtn.x + 10,
+      y: saveBtn.y + 10,
+    });
+
+    assert.equal(drawManager.getPersistPromptState().visible, false);
+    assert.equal(drawManager.activeCount(), 0, '点击[保存]后保存成功应清除桌面标注');
+
+    // 校验隐藏提示卡发生在 captureBitmapBGRA 之前
+    const saveOps = calls.slice(callsIdxBeforeSave);
+    const hidePromptIdx = saveOps.findIndex(
+      (c) => c.op === 'hideOverlayWindow' && c.hwnd === promptCreate.hwnd
+    );
+    const captureIdx = saveOps.findIndex((c) => c.op === 'captureBitmapBGRA');
+    assert.ok(hidePromptIdx >= 0 && captureIdx > hidePromptIdx, '保存前必须先隐藏提示卡再截屏');
+
+    // 校验 PNG 与 JSON 文件已落盘、时间戳命名、PNG 头合法、shapes JSON 可直接回放
+    const expectedStem = formatSaveTimestamp(now);
+    const pngPath = path.join(tmpSavesDir, `${expectedStem}.png`);
+    const jsonPath = path.join(tmpSavesDir, `${expectedStem}.json`);
+    assert.equal(fs.existsSync(pngPath), true, '应生成时间戳命名的 PNG 文件');
+    assert.equal(fs.existsSync(jsonPath), true, '应生成时间戳命名的 shapes JSON 文件');
+
+    const pngBuf = fs.readFileSync(pngPath);
+    assert.deepEqual(pngBuf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const savedJson = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+    assert.equal(savedJson.version, 1);
+    assert.equal(savedJson.pngFile, `${expectedStem}.png`);
+    assert.deepEqual(savedJson.ids, ['keep_me_1']);
+    assert.equal(savedJson.shapes.length, 2);
+    assert.equal(savedJson.shapes[0].color, '#ef4444');
+    assert.equal(savedJson.shapes[0].strokeWidth, 4);
+
+    // 验证 PNG IHDR 宽高与裁剪区域完全一致
+    const ihdrW = pngBuf.readUInt32BE(16);
+    const ihdrH = pngBuf.readUInt32BE(20);
+    assert.equal(ihdrW, savedJson.bounds.width);
+    assert.equal(ihdrH, savedJson.bounds.height);
+    assert.equal(saveOps[captureIdx].width, savedJson.bounds.width);
+    assert.equal(saveOps[captureIdx].height, savedJson.bounds.height);
+
+    // 校验可回放：直接把 savedJson.shapes 送回 POST /v1/draw 正常绘制
+    tick = 60000; // 用户空闲
+    const replayRes = await fetch(`${baseUrl}/v1/draw`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'replayed_1',
+        persist: true,
+        shapes: savedJson.shapes,
+      }),
+    });
+    assert.equal(replayRes.status, 200);
+    const replayBody = await replayRes.json();
+    assert.equal(replayBody.ok, true);
+    assert.equal(replayBody.persist, true);
+    assert.equal(replayBody.shapeCount, 2);
+
+    // 5. POST /v1/draw/save 按 id 保存（不清除桌面标注，且 404/401 正常）
+    now += 2000;
+    const unauthSave = await fetch(`${baseUrl}/v1/draw/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'replayed_1' }),
+    });
+    assert.equal(unauthSave.status, 401);
+
+    const missingSave = await fetch(`${baseUrl}/v1/draw/save`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'not_found_id' }),
+    });
+    assert.equal(missingSave.status, 404);
+
+    const apiSaveRes = await fetch(`${baseUrl}/v1/draw/save`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'replayed_1' }),
+    });
+    assert.equal(apiSaveRes.status, 200);
+    const apiSaveBody = await apiSaveRes.json();
+    assert.equal(apiSaveBody.ok, true);
+    assert.equal(apiSaveBody.id, 'replayed_1');
+    assert.equal(fs.existsSync(apiSaveBody.pngPath), true);
+    assert.equal(fs.existsSync(apiSaveBody.jsonPath), true);
+    assert.equal(drawManager.activeCount(), 1, 'API /v1/draw/save 后标注继续保留在桌面');
+    assert.equal(drawManager.getActiveGroups()[0].saved, true);
+
+    // 6. 按钮三：[丢弃] -> 清除 persist 标注并关闭提示卡
+    tick = 62000;
+    lastInput = 61960;
+    assert.equal(indicator.pollUserInputNow(), true);
+    assert.equal(drawManager.getPersistPromptState().visible, true);
+    const promptRender3 = calls.filter((c) => c.op === 'renderPersistPromptOverlay').slice(-1)[0];
+    const discardBtn = drawManager.getPersistPromptState().layout.buttons.find(
+      (b) => b.id === 'discard'
+    );
+    promptRender3.opts.onClick({
+      x: discardBtn.x + 10,
+      y: discardBtn.y + 10,
+    });
+    assert.equal(drawManager.getPersistPromptState().visible, false);
+    assert.equal(drawManager.activeCount(), 0, '点击[丢弃]必须清除 persist 标注');
+
+    // 日志仍绝不包含标注文本原文
+    assert.equal(JSON.stringify(logs).includes(secretLabel), false);
+  } finally {
+    drawManager.dispose();
+    indicator.dispose();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpSavesDir, { recursive: true, force: true });
+  }
+});
+
+test('persist 提示卡 15 秒超时默认保留在桌面（下次介入再问）', () => {
+  const logs = [];
+  let tick = 50000;
+  let lastInput = 1000;
+  const timers = createFakeTimers();
+  const { native: uiNative } = createDrawNativeStub();
+  const native = {
+    ...uiNative,
+    getTickCount: () => tick,
+    getLastInputTime: () => lastInput,
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  const safety = new SafetyManager({
+    native,
+    indicator,
+    logSink: (entry) => logs.push(entry),
+  });
+  const drawManager = createDrawManager({
+    native,
+    indicator,
+    safety,
+    promptTimeoutMs: 15000,
+    promptPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  try {
+    drawManager.draw({
+      id: 'timeout_persist',
+      persist: true,
+      shapes: [{ type: 'circle', cx: 300, cy: 300, r: 40 }],
+    });
+
+    // 用户介入 -> 弹出提示卡，注册 15 秒超时定时器
+    tick = 52000;
+    lastInput = 51960;
+    assert.equal(indicator.pollUserInputNow(), true);
+    assert.equal(drawManager.getPersistPromptState().visible, true);
+
+    const promptTask = Array.from(timers.tasks.values()).find((t) => t.delay === 15000);
+    assert.ok(promptTask, '提示卡必须注册 15000ms 超时定时器');
+
+    // 15 秒后用户已空闲，触发超时 -> 默认保留在桌面
+    tick = 67000; // idleMs = 15040 >= 1500
+    assert.equal(timers.fireById(promptTask.id), true);
+
+    assert.equal(drawManager.getPersistPromptState().visible, false, '超时后提示卡应自动关闭');
+    assert.equal(drawManager.activeCount(), 1, '15 秒超时默认保留在桌面，不得清除 persist 标注');
+    assert.equal(drawManager.getPersistPromptState().rearmState, 'wait_busy');
+
+    const timeoutLog = logs.find(
+      (e) => e.tool === 'draw:persist_prompt' && e.action === 'keep' && e.reason === 'timeout'
+    );
+    assert.ok(timeoutLog, '超时默认保留应写入动作日志');
+
+    // 下次用户再次介入 -> 提示卡再次弹出
+    tick = 70000;
+    lastInput = 69960;
+    assert.equal(drawManager.pollPersistInterventionNow(), true);
+    assert.equal(drawManager.getPersistPromptState().visible, true);
+  } finally {
+    drawManager.dispose();
+    indicator.dispose();
+  }
+});
+
+test('Esc 急停全清含 persist，急停前有未保存 persist 日志记一条（已保存不重复记未保存）', () => {
+  const tmpSavesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flick-esc-saves-'));
+  const logs = [];
+  let tick = 50000;
+  let lastInput = 1000;
+  let escPressed = false;
+  const timers = createFakeTimers();
+
+  const { native: uiNative } = createDrawNativeStub();
+  const native = {
+    ...uiNative,
+    getTickCount: () => tick,
+    getLastInputTime: () => lastInput,
+    isKeyDown: (vk) => vk === VK_ESCAPE && escPressed,
+    wasKeyPressed: (vk) => {
+      if (vk !== VK_ESCAPE) return false;
+      const hit = escPressed;
+      escPressed = false;
+      return hit;
+    },
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 30000,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+  const safety = new SafetyManager({
+    native,
+    indicator,
+    logSink: (entry) => logs.push(entry),
+  });
+  const drawManager = createDrawManager({
+    native,
+    indicator,
+    safety,
+    savesDir: tmpSavesDir,
+    promptPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  });
+
+  try {
+    // 1. 未保存的 persist + 普通标注 + 提示卡打开 -> Esc 急停全清且记一条未保存日志
+    const secretText = '未保存重要草图SecretText';
+    drawManager.draw({
+      id: 'unsaved_persist_1',
+      persist: true,
+      shapes: [{ type: 'text', x: 100, y: 100, text: secretText }],
+    });
+    drawManager.draw({
+      id: 'normal_before_esc',
+      ttlMs: 10000,
+      shapes: [{ type: 'rect', x: 10, y: 10, width: 30, height: 30 }],
+    });
+
+    // 先触发用户介入弹提示卡
+    tick = 52000;
+    lastInput = 51960;
+    assert.equal(indicator.pollUserInputNow(), true);
+    assert.equal(drawManager.getPersistPromptState().visible, true);
+
+    // 按 Esc 急停
+    escPressed = true;
+    lastInput = tick;
+    assert.equal(safety.checkEmergencyStop(), true);
+    assert.equal(indicator.getState().state, 'stopped');
+    assert.equal(drawManager.activeCount(), 0, 'Esc 急停必须全清含 persist');
+    assert.equal(drawManager.getPersistPromptState().visible, false, 'Esc 急停必须关闭提示卡');
+    assert.equal(drawManager.getPersistPromptState().timerActive, false);
+
+    const unsavedLogs = logs.filter((e) => e.tool === 'draw:persist_unsaved_on_stop');
+    assert.equal(unsavedLogs.length, 1, '急停前有未保存 persist 必须准确记录一条日志');
+    assert.equal(unsavedLogs[0].reason, 'esc_emergency_stop');
+    assert.equal(unsavedLogs[0].unsavedCount, 1);
+    assert.deepEqual(unsavedLogs[0].unsavedIds, ['unsaved_persist_1']);
+    assert.equal(JSON.stringify(logs).includes(secretText), false, '日志绝不可包含标注原文');
+
+    // 2. 恢复后：保存过的 persist 在 Esc 急停时仍全清，但不额外记未保存日志
+    safety.resume();
+    tick = 60000;
+    drawManager.draw({
+      id: 'saved_persist_1',
+      persist: true,
+      shapes: [{ type: 'rect', x: 120, y: 120, width: 80, height: 80 }],
+    });
+    const saveRes = drawManager.save({ id: 'saved_persist_1' });
+    assert.equal(saveRes.statusCode, 200);
+    assert.equal(drawManager.activeCount(), 1);
+
+    escPressed = true;
+    lastInput = tick;
+    assert.equal(safety.checkEmergencyStop(), true);
+    assert.equal(drawManager.activeCount(), 0, '已保存 persist 在 Esc 急停时同样必须清除');
+    assert.equal(
+      logs.filter((e) => e.tool === 'draw:persist_unsaved_on_stop').length,
+      1,
+      '已保存 persist 急停不应新增未保存 persist 日志'
+    );
+  } finally {
+    drawManager.dispose();
+    indicator.dispose();
+    fs.rmSync(tmpSavesDir, { recursive: true, force: true });
   }
 });

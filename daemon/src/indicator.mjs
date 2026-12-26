@@ -26,6 +26,10 @@ export const WS_EX = Object.freeze({
 export const OVERLAY_EX_STYLE =
   WS_EX.LAYERED | WS_EX.TRANSPARENT | WS_EX.TOPMOST | WS_EX.TOOLWINDOW | WS_EX.NOACTIVATE;
 
+// 可交互分层窗口样式（非 click-through、不抢焦点、不进任务栏、置顶）：用于 persist 介入保存提示卡
+export const INTERACTIVE_OVERLAY_EX_STYLE =
+  WS_EX.LAYERED | WS_EX.TOPMOST | WS_EX.TOOLWINDOW | WS_EX.NOACTIVATE;
+
 export const DEFAULT_BORDER_THICKNESS_PX = 4;
 export const DEFAULT_RING_RADIUS_PX = 18; // 直径 36px
 export const DEFAULT_RING_THICKNESS_PX = 3;
