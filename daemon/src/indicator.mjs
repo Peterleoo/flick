@@ -59,6 +59,9 @@ export const TRAY_MENU_CMD = Object.freeze({
   STATUS: 1000,
   DISABLE: 1001,
   ENABLE: 1002,
+  OPEN_SAVES: 1003,
+  OPEN_LOGS: 1004,
+  QUIT: 1005,
 });
 
 export const TRAY_EVENTS = Object.freeze({
@@ -184,7 +187,10 @@ export function formatTrayTooltip(state, goal = '', { stopReason = null } = {}) 
 /**
  * 纯函数：生成托盘右键菜单项（顶部只读状态项 + 分隔线 + 一键禁用/启用切换项）。
  */
-export function buildTrayMenuItems(state, { goal = '', stopReason = null } = {}) {
+export function buildTrayMenuItems(
+  state,
+  { goal = '', stopReason = null, includeOps = false } = {}
+) {
   const isStopped = state === 'stopped';
   const shortGoal = truncateGoal(goal, 32);
   let statusLabel = '状态: 空闲（已启用）';
@@ -197,23 +203,38 @@ export function buildTrayMenuItems(state, { goal = '', stopReason = null } = {})
     statusLabel = shortGoal ? `状态: 待审批（${shortGoal}）` : '状态: 待审批';
   }
 
-  return [
+  const items = [
     { id: TRAY_MENU_CMD.STATUS, label: statusLabel, enabled: false },
     { type: 'separator' },
     isStopped
       ? { id: TRAY_MENU_CMD.ENABLE, label: '启用 Flick（恢复）', enabled: true }
       : { id: TRAY_MENU_CMD.DISABLE, label: '禁用 Flick（急停）', enabled: true },
   ];
+
+  if (includeOps) {
+    items.push(
+      { type: 'separator' },
+      { id: TRAY_MENU_CMD.OPEN_SAVES, label: '打开标注保存目录', enabled: true },
+      { id: TRAY_MENU_CMD.OPEN_LOGS, label: '打开动作日志目录', enabled: true },
+      { type: 'separator' },
+      { id: TRAY_MENU_CMD.QUIT, label: '退出 Flick', enabled: true }
+    );
+  }
+
+  return items;
 }
 
 /**
- * 纯函数：将 Win32 托盘菜单命令 ID 映射为语义动作（'disable' | 'enable' | 'status' | null）。
+ * 纯函数：将 Win32 托盘菜单命令 ID 映射为语义动作（'disable' | 'enable' | 'status' | 'open_saves' | 'open_logs' | 'quit' | null）。
  */
 export function mapTrayMenuCommand(commandId) {
   const id = Number(commandId);
   if (id === TRAY_MENU_CMD.DISABLE) return 'disable';
   if (id === TRAY_MENU_CMD.ENABLE) return 'enable';
   if (id === TRAY_MENU_CMD.STATUS) return 'status';
+  if (id === TRAY_MENU_CMD.OPEN_SAVES) return 'open_saves';
+  if (id === TRAY_MENU_CMD.OPEN_LOGS) return 'open_logs';
+  if (id === TRAY_MENU_CMD.QUIT) return 'quit';
   return null;
 }
 
@@ -615,6 +636,7 @@ export function createIndicator({
       : safety && typeof safety.isUserBusy === 'function'
         ? () => safety.isUserBusy()
         : null;
+  let trayOpsActionHandler = null;
   let trayActionHandler =
     typeof onTrayAction === 'function'
       ? onTrayAction
@@ -699,6 +721,13 @@ export function createIndicator({
     if (!action || action === 'status') {
       return { action, handled: false };
     }
+    if (action === 'open_saves' || action === 'open_logs' || action === 'quit') {
+      if (typeof trayOpsActionHandler === 'function') {
+        safeCall(`onTrayOpsAction(${action})`, () => trayOpsActionHandler(action));
+        return { action, handled: true };
+      }
+      return { action, handled: false };
+    }
     if (typeof trayActionHandler === 'function') {
       safeCall(`onTrayAction(${action})`, () => trayActionHandler(action));
     } else if (action === 'disable') {
@@ -723,6 +752,7 @@ export function createIndicator({
       const items = buildTrayMenuItems(currentState, {
         goal: currentGoal,
         stopReason: currentState === 'stopped' ? readStopReason() : null,
+        includeOps: typeof trayOpsActionHandler === 'function',
       });
       if (!trayHandle || !native || typeof native.showTrayMenu !== 'function') {
         return { intent, items, commandId: 0, action: null, handled: false };
@@ -1315,6 +1345,10 @@ export function createIndicator({
       trayActionHandler = typeof fn === 'function' ? fn : null;
     },
 
+    setTrayOpsActionHandler(fn) {
+      trayOpsActionHandler = typeof fn === 'function' ? fn : null;
+    },
+
     setApprovalActionHandler(fn) {
       approvalActionHandler = typeof fn === 'function' ? fn : null;
     },
@@ -1335,6 +1369,7 @@ export function createIndicator({
       return buildTrayMenuItems(currentState, {
         goal: currentGoal,
         stopReason: currentState === 'stopped' ? readStopReason() : null,
+        includeOps: typeof trayOpsActionHandler === 'function',
       });
     },
 

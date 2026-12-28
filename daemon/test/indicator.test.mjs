@@ -1422,3 +1422,41 @@ test('高风险审批可点击直批卡：不抢焦点渲染双按钮，端到�
     indicator.dispose();
   }
 });
+
+test('托盘运维菜单项：注册 onTrayOpsAction 后展示打开目录与退出项并准确分发', () => {
+  const opsCalled = [];
+  const uiStub = createNativeIndicatorStub();
+  const indicator = createIndicator({
+    native: uiStub.native,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+  });
+
+  try {
+    // 默认不包含运维项（保持精简兼容）
+    assert.equal(indicator.getTrayMenuItems().length, 3);
+
+    indicator.setTrayOpsActionHandler((action) => opsCalled.push(action));
+    const items = indicator.getTrayMenuItems();
+    assert.ok(items.some((i) => i.id === TRAY_MENU_CMD.OPEN_SAVES));
+    assert.ok(items.some((i) => i.id === TRAY_MENU_CMD.OPEN_LOGS));
+    assert.ok(items.some((i) => i.id === TRAY_MENU_CMD.QUIT));
+
+    assert.deepEqual(indicator.handleTrayMenuCommand(TRAY_MENU_CMD.OPEN_SAVES), {
+      action: 'open_saves',
+      handled: true,
+    });
+    assert.deepEqual(indicator.handleTrayMenuCommand(TRAY_MENU_CMD.OPEN_LOGS), {
+      action: 'open_logs',
+      handled: true,
+    });
+    assert.deepEqual(indicator.handleTrayMenuCommand(TRAY_MENU_CMD.QUIT), {
+      action: 'quit',
+      handled: true,
+    });
+    assert.deepEqual(opsCalled, ['open_saves', 'open_logs', 'quit']);
+  } finally {
+    indicator.dispose();
+  }
+});

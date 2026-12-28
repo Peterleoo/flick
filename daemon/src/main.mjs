@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, loadOrCreateToken } from './config.mjs';
@@ -125,6 +127,21 @@ async function main() {
     );
   }
 
+  const openFolderInExplorer = (dirPath) => {
+    try {
+      const targetDir = path.resolve(dirPath);
+      fs.mkdirSync(targetDir, { recursive: true });
+      if (process.platform === 'win32') {
+        const child = spawn('explorer.exe', [targetDir], { detached: true, stdio: 'ignore' });
+        child.unref();
+      }
+    } catch (err) {
+      console.warn(
+        `[desktop-hand] 打开目录失败 (${dirPath}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  };
+
   const shutdown = (signal) => {
     console.log(`[desktop-hand] 收到 ${signal}，正在关闭...`);
     safety.unregisterEmergencyHotKey();
@@ -135,6 +152,16 @@ async function main() {
       process.exit(0);
     });
   };
+
+  indicator.setTrayOpsActionHandler((action) => {
+    if (action === 'open_saves') {
+      openFolderInExplorer(config.savesDir);
+    } else if (action === 'open_logs') {
+      openFolderInExplorer(path.dirname(config.logFile));
+    } else if (action === 'quit') {
+      shutdown('TRAY_QUIT');
+    }
+  });
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
