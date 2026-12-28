@@ -63,6 +63,23 @@ test('风险分级：低/中/高关键词命中与不命中', () => {
   // window:close 永远高风险
   assert.equal(classifyActionRisk({ type: 'window:close', target: '100:200' }).risk, 'high');
 
+  // 点击关闭/退出按钮与 Alt+F4 与 window:close 保持一致高风险，且不误伤“关闭通知”等普通开关
+  for (const name of ['关闭', '关闭窗口', '退出', 'Close', 'Close Window', 'Exit', 'Quit']) {
+    const closeBtn = classifyActionRisk(
+      { type: 'click' },
+      { targetControl: { name, role: 'button' } }
+    );
+    assert.equal(closeBtn.risk, 'high', `控件 "${name}" 应判定为 high`);
+    assert.ok(closeBtn.reasons.includes('window_close_control'));
+  }
+  assert.equal(
+    classifyActionRisk({ type: 'click' }, { targetControl: { name: '关闭通知', role: 'button' } }).risk,
+    'medium'
+  );
+  const altF4 = classifyActionRisk({ type: 'key', keys: 'Alt+F4' });
+  assert.equal(altF4.risk, 'high');
+  assert.ok(altF4.reasons.includes('alt_f4_close'));
+
   // 文件管理器窗口中的 delete 键判定高风险
   const fmDel = classifyActionRisk(
     { type: 'key', keys: 'delete' },
