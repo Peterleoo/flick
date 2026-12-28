@@ -73,6 +73,7 @@ async function main() {
     native,
     indicator,
     safety,
+    savesDir: config.savesDir,
   });
 
   // 4. 启动 HTTP 服务与 Esc 急停轮询
@@ -103,6 +104,7 @@ async function main() {
   console.log(`[desktop-hand] Token 文件: ${tokenFile} (${created ? '首次生成' : '已加载'})`);
   console.log(`[desktop-hand] 配对 Token: ${token}`);
   console.log(`[desktop-hand] 动作日志: ${config.logFile}`);
+  console.log(`[desktop-hand] 标注保存目录: ${config.savesDir}`);
   console.log(`[desktop-hand] 被控提示空闲保持: ${config.indicatorIdleTimeoutMs}ms`);
   if (hotkeyRes.ok) {
     console.log('[desktop-hand] 全局急停热键: Ctrl+Alt+Esc（与 Esc 单键、托盘禁用、/v1/stop 并列）');

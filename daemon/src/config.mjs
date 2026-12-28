@@ -92,6 +92,8 @@ function parseArgs(argv = []) {
       out.tokenFile = argv[++i];
     } else if (arg === '--log-file' && i + 1 < argv.length) {
       out.logFile = argv[++i];
+    } else if (arg === '--saves-dir' && i + 1 < argv.length) {
+      out.savesDir = argv[++i];
     } else if (arg === '--indicator-idle-timeout-ms' && i + 1 < argv.length) {
       out.indicatorIdleTimeoutMs = argv[++i];
     } else if (arg === '--approval-ttl-ms' && i + 1 < argv.length) {
@@ -335,6 +337,9 @@ export function loadConfig({
   const logFile = path.resolve(
     cli.logFile ?? env.DESKTOP_HAND_LOG_FILE ?? path.join(daemonDir, 'actions.jsonl')
   );
+  const savesDir = path.resolve(
+    cli.savesDir ?? env.DESKTOP_HAND_SAVES_DIR ?? path.resolve(daemonDir, '..', 'saves')
+  );
 
   const rawIdleTimeout =
     cli.indicatorIdleTimeoutMs ??
@@ -381,6 +386,7 @@ export function loadConfig({
     port,
     tokenFile,
     logFile,
+    savesDir,
     indicatorIdleTimeoutMs: Math.floor(indicatorIdleTimeoutMs),
     approvalTtlMs: Math.floor(approvalTtlMs),
     sensitivePatterns,
