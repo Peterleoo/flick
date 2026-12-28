@@ -11,6 +11,17 @@ export const MAX_ACT_STEPS = 32;
 export const RECT_TOLERANCE_PX = 4;
 export const DEFAULT_WAIT_FOR_TIMEOUT_MS = 5000;
 export const MAX_WAIT_MS = 30000;
+export const DEFAULT_POST_ACT_SETTLE_MS = 120;
+
+const UI_MUTATING_ACTIONS = new Set([
+  'click',
+  'doubleClick',
+  'rightClick',
+  'type',
+  'key',
+  'scroll',
+  'drag',
+]);
 
 export const SUPPORTED_ACTIONS = new Set([
   'click',
@@ -288,10 +299,15 @@ export function createActRunner({
   native,
   indicator = safety?.indicator ?? null,
   appAllowlist = [],
+  postActSettleMs = DEFAULT_POST_ACT_SETTLE_MS,
   sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
   nowFn = () => Date.now(),
 } = {}) {
   const allowlist = Array.isArray(appAllowlist) ? [...appAllowlist] : [];
+  const settleMs =
+    Number.isFinite(postActSettleMs) && postActSettleMs >= 0
+      ? Math.floor(postActSettleMs)
+      : DEFAULT_POST_ACT_SETTLE_MS;
 
   function checkTargetIntegrity(fgWindow, goal) {
     const hasCurrentFn = typeof native?.getCurrentProcessIntegrityLevel === 'function';
@@ -851,9 +867,15 @@ export function createActRunner({
         }
       }
 
-      // 动作后观察并生成控件树 diff 摘要
+      // 动作后观察并生成控件树 diff 摘要（含 UI 变更动作时先短 settle，避免抓到渲染半成品）
       let observation;
       try {
+        const hasMutatingSuccess = results.some(
+          (r) => r.ok && UI_MUTATING_ACTIONS.has(actions[r.index]?.type)
+        );
+        if (hasMutatingSuccess && settleMs > 0 && !stopped && !busy && !safety.isStopped()) {
+          await sleepFn(settleMs);
+        }
         const afterObs = observer.observe();
         const diff = computeControlDiff(beforeObs?.controls ?? [], afterObs.controls);
         observation = {

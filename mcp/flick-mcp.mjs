@@ -65,6 +65,14 @@ export const TOOLS = Object.freeze([
           maximum: 400,
           description: '最大返回 UIA 控件节点数（默认 120，上限 400）。',
         },
+        interactiveOnly: {
+          type: 'boolean',
+          description: '是否仅返回可交互/获焦/敏感控件（过滤静态文本与容器噪音，默认 false）。',
+        },
+        nameContains: {
+          type: 'string',
+          description: '按控件名称大小写不敏感子串过滤（敏感窗口遮蔽时自动忽略）。',
+        },
       },
       additionalProperties: false,
     },
@@ -773,6 +781,8 @@ export function createMcpHandler({
       if (args.window !== undefined) body.window = args.window;
       if (args.screenshot !== undefined) body.screenshot = Boolean(args.screenshot);
       if (args.maxNodes !== undefined) body.maxNodes = args.maxNodes;
+      if (args.interactiveOnly !== undefined) body.interactiveOnly = Boolean(args.interactiveOnly);
+      if (args.nameContains !== undefined) body.nameContains = args.nameContains;
 
       const resp = await callDaemon('POST', '/v1/observe', body);
       if (resp.statusCode >= 200 && resp.statusCode < 300) {

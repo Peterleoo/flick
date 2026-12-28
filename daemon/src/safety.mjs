@@ -39,6 +39,10 @@ export const APPROVAL_RECT_TOLERANCE_PX = 4;
 export const HIGH_RISK_KEYWORD_RE =
   /(发送|删除|付款|支付|提交|确认支付|send|delete|pay|submit|remove)/i;
 
+// 窗口关闭/退出类控件精确匹配（避免误伤“关闭通知”等普通开关）
+export const CLOSE_CONTROL_RE =
+  /^(关闭|关闭窗口|退出|close|close\s+window|exit|quit)$/i;
+
 // 文件管理器类进程名
 const FILE_MANAGER_PROCESS_RE =
   /^(explorer|totalcmd|totalcmd64|doublecmd|files|onecommander|dopus)(\.exe)?$/i;
@@ -133,6 +137,19 @@ function hasDeleteKey(keysStr) {
 }
 
 /**
+ * 判断按键组合是否为 Alt+F4 关闭窗口快捷键。
+ */
+function isAltF4Key(keysStr) {
+  if (typeof keysStr !== 'string') return false;
+  const tokens = keysStr
+    .toLowerCase()
+    .split('+')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return tokens.includes('alt') && tokens.includes('f4');
+}
+
+/**
  * 判断单个动作的风险等级。
  * 调用方可显式标 risk:"high" 升级，绝不可降级 daemon 判定。
  */
@@ -179,6 +196,22 @@ export function classifyActionRisk(action, context = {}) {
   if (typeof targetName === 'string' && targetName && HIGH_RISK_KEYWORD_RE.test(targetName)) {
     risk = maxRisk(risk, 'high');
     reasons.push('high_risk_keyword');
+  }
+
+  // 检查点击关闭/退出类按钮，与 window:close 保持一致的高风险语义
+  if (
+    (type === 'click' || type === 'doubleClick') &&
+    typeof targetName === 'string' &&
+    CLOSE_CONTROL_RE.test(targetName.trim())
+  ) {
+    risk = maxRisk(risk, 'high');
+    reasons.push('window_close_control');
+  }
+
+  // 检查 Alt+F4 快捷键关闭窗口
+  if (type === 'key' && isAltF4Key(action?.keys)) {
+    risk = maxRisk(risk, 'high');
+    reasons.push('alt_f4_close');
   }
 
   // 检查文件管理器窗口中的 delete 按键
@@ -825,6 +858,17 @@ export class SafetyManager {
     let latest = '';
     for (const record of this.pendingApprovals.values()) {
       latest = record.goal ?? '';
+    }
+    return latest;
+  }
+
+  /**
+   * 获取最近一条待审批记录的 batchId（供桌面审批卡片直批使用）。
+   */
+  getLatestPendingBatchId() {
+    let latest = null;
+    for (const batchId of this.pendingApprovals.keys()) {
+      latest = batchId;
     }
     return latest;
   }

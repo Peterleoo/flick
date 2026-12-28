@@ -89,6 +89,112 @@ export function createDaemonServer({
     }
   }
 
+  async function resolvePendingApproval({ batchId, approve, source = 'api' }) {
+    const pending = safety.consumePendingApproval(batchId);
+    if (!pending) {
+      return { statusCode: 404, body: { ok: false, error: 'batch_not_found' } };
+    }
+    if (!approve) {
+      safety.logAction({
+        tool: 'approve',
+        batchId,
+        goal: pending.goal,
+        source,
+        result: 'rejected',
+      });
+      syncPostResolutionIndicator();
+      return { statusCode: 200, body: { ok: true, batchId, approved: false } };
+    }
+    if (safety.checkEmergencyStop()) {
+      syncPostResolutionIndicator();
+      const stopReason = safety.getStopReason?.() ?? null;
+      return {
+        statusCode: 409,
+        body: {
+          ok: false,
+          stopped: true,
+          ...(stopReason ? { stopReason } : {}),
+          error: 'daemon 处于急停状态，无法执行已批准批次',
+        },
+      };
+    }
+    const validation = safety.validatePendingApproval(pending, { observer });
+    if (!validation.valid) {
+      safety.logAction({
+        tool: 'approve',
+        batchId,
+        goal: pending.goal,
+        kind: pending.kind,
+        source,
+        result: 'approval_invalid',
+        reason: validation.reason,
+        error: validation.error,
+        binding: pending.binding,
+        actual: validation.actual,
+      });
+      syncPostResolutionIndicator();
+      if (safety?.indicator && safety.indicator !== indicator) {
+        if (safety.isStopped()) {
+          safety.indicator.setState('stopped');
+        } else if (safety.pendingCount() > 0) {
+          safety.indicator.setState('approval', safety.getLatestPendingGoal?.() ?? '');
+        } else {
+          safety.indicator.setState('idle');
+        }
+      }
+      return {
+        statusCode: 409,
+        body: {
+          ok: false,
+          approvalInvalid: true,
+          reason: validation.reason,
+          error: validation.error,
+        },
+      };
+    }
+    if (pending.kind === 'act') {
+      const result = await actRunner.execute(pending.payload, {
+        approved: true,
+        controller: pending.controller,
+      });
+      return result;
+    }
+    if (pending.kind === 'window') {
+      indicator?.setState(
+        'acting',
+        pending.goal ?? '',
+        pending.controller !== undefined ? { controller: pending.controller } : undefined
+      );
+      try {
+        const result = await windowManager.handle(pending.payload, { approved: true });
+        return result;
+      } finally {
+        syncPostResolutionIndicator();
+      }
+    }
+    throw new HttpError(500, `未知待审批类型: ${pending.kind}`);
+  }
+
+  // 绑定桌面高风险审批卡片的点击回调（无需切回聊天窗，直接原地批准/拒绝）
+  const onDesktopApprovalAction = (action) => {
+    if (action !== 'approve' && action !== 'reject') return;
+    const batchId = safety?.getLatestPendingBatchId?.();
+    if (!batchId) return;
+    Promise.resolve(
+      resolvePendingApproval({
+        batchId,
+        approve: action === 'approve',
+        source: 'desktop_card',
+      })
+    ).catch(() => {
+      // 桌面卡片异步回调异常不抛出未处理拒绝
+    });
+  };
+  indicator?.setApprovalActionHandler?.(onDesktopApprovalAction);
+  if (safety?.indicator && safety.indicator !== indicator) {
+    safety.indicator.setApprovalActionHandler?.(onDesktopApprovalAction);
+  }
+
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -191,87 +297,13 @@ export function createDaemonServer({
         if (typeof body.approve !== 'boolean') {
           throw new HttpError(400, 'approve 必须为布尔值');
         }
-        const pending = safety.consumePendingApproval(body.batchId);
-        if (!pending) {
-          sendJson(res, 404, { ok: false, error: 'batch_not_found' });
-          return;
-        }
-        if (!body.approve) {
-          safety.logAction({
-            tool: 'approve',
-            batchId: body.batchId,
-            goal: pending.goal,
-            result: 'rejected',
-          });
-          syncPostResolutionIndicator();
-          sendJson(res, 200, { ok: true, batchId: body.batchId, approved: false });
-          return;
-        }
-        if (safety.checkEmergencyStop()) {
-          syncPostResolutionIndicator();
-          const stopReason = safety.getStopReason?.() ?? null;
-          sendJson(res, 409, {
-            ok: false,
-            stopped: true,
-            ...(stopReason ? { stopReason } : {}),
-            error: 'daemon 处于急停状态，无法执行已批准批次',
-          });
-          return;
-        }
-        const validation = safety.validatePendingApproval(pending, { observer });
-        if (!validation.valid) {
-          safety.logAction({
-            tool: 'approve',
-            batchId: body.batchId,
-            goal: pending.goal,
-            kind: pending.kind,
-            result: 'approval_invalid',
-            reason: validation.reason,
-            error: validation.error,
-            binding: pending.binding,
-            actual: validation.actual,
-          });
-          syncPostResolutionIndicator();
-          if (safety?.indicator && safety.indicator !== indicator) {
-            if (safety.isStopped()) {
-              safety.indicator.setState('stopped');
-            } else if (safety.pendingCount() > 0) {
-              safety.indicator.setState('approval', safety.getLatestPendingGoal?.() ?? '');
-            } else {
-              safety.indicator.setState('idle');
-            }
-          }
-          sendJson(res, 409, {
-            ok: false,
-            approvalInvalid: true,
-            reason: validation.reason,
-            error: validation.error,
-          });
-          return;
-        }
-        if (pending.kind === 'act') {
-          const result = await actRunner.execute(pending.payload, {
-            approved: true,
-            controller: pending.controller,
-          });
-          sendJson(res, result.statusCode, result.body);
-          return;
-        }
-        if (pending.kind === 'window') {
-          indicator?.setState(
-            'acting',
-            pending.goal ?? '',
-            pending.controller !== undefined ? { controller: pending.controller } : undefined
-          );
-          try {
-            const result = await windowManager.handle(pending.payload, { approved: true });
-            sendJson(res, result.statusCode, result.body);
-          } finally {
-            syncPostResolutionIndicator();
-          }
-          return;
-        }
-        throw new HttpError(500, `未知待审批类型: ${pending.kind}`);
+        const result = await resolvePendingApproval({
+          batchId: body.batchId,
+          approve: body.approve,
+          source: 'api',
+        });
+        sendJson(res, result.statusCode, result.body);
+        return;
       }
 
       if (method === 'POST' && pathname === '/v1/window') {

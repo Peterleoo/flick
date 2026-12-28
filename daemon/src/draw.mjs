@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { encodePngFromBgra } from './capture.mjs';
 import {
   DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
@@ -25,7 +26,12 @@ export const MAX_DRAW_ID_LENGTH = 64;
 export const MAX_DRAW_CANVAS_DIM = 4096;
 
 export const DEFAULT_PERSIST_PROMPT_TIMEOUT_MS = 15000;
-export const DEFAULT_DRAW_SAVES_DIR = 'F:\\flick\\saves';
+export const DEFAULT_DRAW_SAVES_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  'saves'
+);
 export const DEFAULT_SAVE_CROP_PADDING_PX = 16;
 export const PERSIST_PROMPT_TITLE = '保留这幅标注？';
 export const PERSIST_PROMPT_CARD_WIDTH = 312;

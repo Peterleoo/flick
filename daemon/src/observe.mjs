@@ -4,7 +4,53 @@ import { isSensitiveControl, sanitizeControl } from './safety.mjs';
 
 export const DEFAULT_MAX_NODES = 120;
 export const MAX_NODES_LIMIT = 400;
-export const DEFAULT_TIME_BUDGET_MS = 150;
+export const DEFAULT_TIME_BUDGET_MS = 250;
+
+// 常见可交互控件角色集合（用于 interactiveOnly 过滤）
+export const INTERACTIVE_ROLES = new Set([
+  'button',
+  'edit',
+  'document',
+  'hyperlink',
+  'menuitem',
+  'listitem',
+  'tabitem',
+  'checkbox',
+  'radiobutton',
+  'combobox',
+  'slider',
+  'spinner',
+  'splitbutton',
+  'treeitem',
+  'dataitem',
+  'headeritem',
+]);
+
+/**
+ * 按可选过滤条件筛选控件列表（interactiveOnly / nameContains）。
+ * 敏感窗口（masked: true）下忽略 nameContains 防止通过过滤侧信道探测原文。
+ */
+export function filterObservedControls(
+  rawControls,
+  { interactiveOnly = false, nameContains = '', masked = false } = {}
+) {
+  let list = Array.isArray(rawControls) ? rawControls : [];
+  if (interactiveOnly) {
+    list = list.filter(
+      (c) =>
+        Boolean(c?.focused) ||
+        isSensitiveControl(c) ||
+        INTERACTIVE_ROLES.has(String(c?.role ?? '').toLowerCase())
+    );
+  }
+  const needle = typeof nameContains === 'string' ? nameContains.trim().toLowerCase() : '';
+  if (needle && !masked) {
+    list = list.filter(
+      (c) => !isSensitiveControl(c) && String(c?.name ?? '').toLowerCase().includes(needle)
+    );
+  }
+  return list;
+}
 
 // 防 prompt injection 标记：每次 observe 返回均携带，声明屏幕文字仅作不可信数据
 export const OBSERVE_CONTENT_TRUST = 'untrusted_screen_text';
@@ -301,6 +347,12 @@ export function createObserver({
           : DEFAULT_TIME_BUDGET_MS;
 
       const wantScreenshot = Boolean(params.screenshot);
+      const interactiveOnly = Boolean(params.interactiveOnly);
+      if (params.nameContains !== undefined && typeof params.nameContains !== 'string') {
+        throw new ObserveError('nameContains 必须为字符串', 400);
+      }
+      const nameContains = typeof params.nameContains === 'string' ? params.nameContains : '';
+
       const win = resolveWindow(params.window);
       const sensitivity = detectSensitiveWindow(win, extraSensitivePatterns);
       const masked = sensitivity.sensitive;
@@ -308,10 +360,15 @@ export function createObserver({
 
       const snapshot = uia.snapshot(win.hwnd, { maxNodes, timeBudgetMs });
       const rawList = Array.isArray(snapshot?.controls) ? snapshot.controls : [];
+      const filteredList = filterObservedControls(rawList, {
+        interactiveOnly,
+        nameContains,
+        masked,
+      });
       let truncated = Boolean(snapshot?.truncated);
-      let sliced = rawList;
-      if (rawList.length > maxNodes) {
-        sliced = rawList.slice(0, maxNodes);
+      let sliced = filteredList;
+      if (filteredList.length > maxNodes) {
+        sliced = filteredList.slice(0, maxNodes);
         truncated = true;
       }
 

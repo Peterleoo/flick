@@ -23,6 +23,7 @@ import {
   MAX_LONG_EDGE,
 } from '../src/capture.mjs';
 import { SafetyManager } from '../src/safety.mjs';
+import { isNoisyEmptyContainer } from '../src/uia.mjs';
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -740,4 +741,50 @@ test('observe 返回 display 校准信息（物理分辨率、虚拟屏 rect、�
   assert.equal(obsShot.screenshot.scaleX, 0.8);
   assert.equal(obsShot.screenshot.scaleY, 0.8);
   assert.equal(obsShot.display.screenshot.scale, 0.8);
+});
+
+test('UIA 去噪与 observe 过滤：空容器判定、interactiveOnly 与 nameContains（敏感窗口不按名过滤）', () => {
+  // 1. UIA 空结构容器噪音判定
+  assert.equal(isNoisyEmptyContainer({ role: 'pane', name: '', focused: false }), true);
+  assert.equal(isNoisyEmptyContainer({ role: 'group', name: '   ', focused: false }), true);
+  assert.equal(isNoisyEmptyContainer({ role: 'pane', name: '边栏', focused: false }), false);
+  assert.equal(isNoisyEmptyContainer({ role: 'pane', name: '', focused: true }), false);
+  assert.equal(isNoisyEmptyContainer({ role: 'button', name: '', focused: false }), false);
+
+  // 2. interactiveOnly + nameContains 过滤
+  const win = {
+    hwnd: 901,
+    pid: 99,
+    title: 'Editor',
+    process: 'code.exe',
+    rect: { x: 0, y: 0, width: 1200, height: 800 },
+  };
+  const controls = [
+    { role: 'text', name: '静态标题', rect: { x: 0, y: 0, width: 100, height: 20 }, enabled: true, focused: false },
+    { role: 'button', name: '保存文件', rect: { x: 0, y: 30, width: 80, height: 30 }, enabled: true, focused: false },
+    { role: 'edit', name: '搜索框', rect: { x: 0, y: 70, width: 200, height: 30 }, enabled: true, focused: true },
+    { role: 'pane', name: '状态区', rect: { x: 0, y: 110, width: 200, height: 20 }, enabled: true, focused: false },
+  ];
+  const nativeStub = { getForegroundWindow: () => win, getWindowInfo: () => win };
+  const uiaStub = { snapshot: () => ({ controls, truncated: false }) };
+  const observer = createObserver({ native: nativeStub, uia: uiaStub });
+
+  const onlyInteractive = observer.observe({ interactiveOnly: true });
+  assert.equal(onlyInteractive.controls.length, 2);
+  assert.deepEqual(onlyInteractive.controls.map((c) => c.name), ['保存文件', '搜索框']);
+
+  const byName = observer.observe({ nameContains: '保存' });
+  assert.equal(byName.controls.length, 1);
+  assert.equal(byName.controls[0].name, '保存文件');
+
+  // 3. 敏感窗口（masked: true）自动忽略 nameContains，防止侧信道探测
+  const secretWin = { ...win, title: '1Password Vault', process: '1Password.exe' };
+  const secretObserver = createObserver({
+    native: { getForegroundWindow: () => secretWin, getWindowInfo: () => secretWin },
+    uia: uiaStub,
+  });
+  const maskedObs = secretObserver.observe({ nameContains: '保存' });
+  assert.equal(maskedObs.masked, true);
+  assert.equal(maskedObs.controls.length, 4);
+  assert.ok(maskedObs.controls.every((c) => c.name === ''));
 });

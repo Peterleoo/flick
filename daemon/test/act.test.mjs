@@ -801,3 +801,54 @@ test('禁向提权窗口注入：前台完整性级别高于 daemon 拒绝 403�
   assert.ok(throwEnv.sentBatches.length > 0);
   assert.ok(throwEnv.logs.some((e) => e.tool === 'act' && e.result === 'integrity_check_failed'));
 });
+
+test('act 后置观察短 settle：仅在 UI 变更动作成功后等待 settleMs 再采样', async () => {
+  const slept = [];
+  const win = {
+    hwnd: 700,
+    pid: 77,
+    title: 'Notepad',
+    process: 'notepad.exe',
+    rect: { x: 0, y: 0, width: 800, height: 600 },
+  };
+  const native = {
+    getTickCount: () => 50000,
+    getLastInputTime: () => 1000,
+    isKeyDown: () => false,
+    wasKeyPressed: () => false,
+    getForegroundWindow: () => win,
+    getFocusedWindow: () => ({ hwnd: 700, hwndActive: 700, hwndFocus: 701 }),
+    getWindowInfo: () => win,
+    getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    sendInputs: (inputs) => inputs.length,
+  };
+  const safety = new SafetyManager({ native });
+  const observer = createObserver({
+    native,
+    uia: { snapshot: () => ({ controls: [], truncated: false }) },
+    safety,
+  });
+  const injector = createInjector({ native, safety, sleepFn: async () => {} });
+  const actRunner = createActRunner({
+    observer,
+    injector,
+    safety,
+    native,
+    postActSettleMs: 120,
+    sleepFn: async (ms) => {
+      slept.push(ms);
+    },
+  });
+
+  // 1. 纯 wait 不触发额外 post-act settle
+  await actRunner.execute({ actions: [{ type: 'wait', ms: 50 }] });
+  assert.equal(slept.includes(120), false);
+
+  // 2. 包含 click 的批次在后置 observe 前触发 120ms settle
+  slept.length = 0;
+  const res = await actRunner.execute({
+    actions: [{ type: 'click', target: { x: 100, y: 100 } }],
+  });
+  assert.equal(res.body.ok, true);
+  assert.ok(slept.includes(120));
+});

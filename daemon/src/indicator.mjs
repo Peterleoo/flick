@@ -46,11 +46,22 @@ export const DEFAULT_USER_INPUT_POLL_INTERVAL_MS = 80; // <300ms 退让消失延
 export const DEFAULT_MAX_GOAL_LENGTH = 48;
 export const MAX_TRAY_TOOLTIP_LENGTH = 127; // NOTIFYICONDATAW.szTip 最大 127 个 UTF-16 字符 + '\0'
 
+// 高风险审批可点击直批卡尺寸与按钮定义（复用 INTERACTIVE_OVERLAY_EX_STYLE，不抢焦点）
+export const APPROVAL_CARD_WIDTH = 340;
+export const APPROVAL_CARD_HEIGHT = 88;
+export const APPROVAL_CARD_ACTIONS = Object.freeze([
+  Object.freeze({ id: 'approve', label: '批准执行', variant: 'primary' }),
+  Object.freeze({ id: 'reject', label: '拒绝 (Esc)', variant: 'danger' }),
+]);
+
 // 系统托盘右键菜单命令 ID 与回调鼠标事件常量
 export const TRAY_MENU_CMD = Object.freeze({
   STATUS: 1000,
   DISABLE: 1001,
   ENABLE: 1002,
+  OPEN_SAVES: 1003,
+  OPEN_LOGS: 1004,
+  QUIT: 1005,
 });
 
 export const TRAY_EVENTS = Object.freeze({
@@ -176,7 +187,10 @@ export function formatTrayTooltip(state, goal = '', { stopReason = null } = {}) 
 /**
  * 纯函数：生成托盘右键菜单项（顶部只读状态项 + 分隔线 + 一键禁用/启用切换项）。
  */
-export function buildTrayMenuItems(state, { goal = '', stopReason = null } = {}) {
+export function buildTrayMenuItems(
+  state,
+  { goal = '', stopReason = null, includeOps = false } = {}
+) {
   const isStopped = state === 'stopped';
   const shortGoal = truncateGoal(goal, 32);
   let statusLabel = '状态: 空闲（已启用）';
@@ -189,23 +203,38 @@ export function buildTrayMenuItems(state, { goal = '', stopReason = null } = {})
     statusLabel = shortGoal ? `状态: 待审批（${shortGoal}）` : '状态: 待审批';
   }
 
-  return [
+  const items = [
     { id: TRAY_MENU_CMD.STATUS, label: statusLabel, enabled: false },
     { type: 'separator' },
     isStopped
       ? { id: TRAY_MENU_CMD.ENABLE, label: '启用 Flick（恢复）', enabled: true }
       : { id: TRAY_MENU_CMD.DISABLE, label: '禁用 Flick（急停）', enabled: true },
   ];
+
+  if (includeOps) {
+    items.push(
+      { type: 'separator' },
+      { id: TRAY_MENU_CMD.OPEN_SAVES, label: '打开标注保存目录', enabled: true },
+      { id: TRAY_MENU_CMD.OPEN_LOGS, label: '打开动作日志目录', enabled: true },
+      { type: 'separator' },
+      { id: TRAY_MENU_CMD.QUIT, label: '退出 Flick', enabled: true }
+    );
+  }
+
+  return items;
 }
 
 /**
- * 纯函数：将 Win32 托盘菜单命令 ID 映射为语义动作（'disable' | 'enable' | 'status' | null）。
+ * 纯函数：将 Win32 托盘菜单命令 ID 映射为语义动作（'disable' | 'enable' | 'status' | 'open_saves' | 'open_logs' | 'quit' | null）。
  */
 export function mapTrayMenuCommand(commandId) {
   const id = Number(commandId);
   if (id === TRAY_MENU_CMD.DISABLE) return 'disable';
   if (id === TRAY_MENU_CMD.ENABLE) return 'enable';
   if (id === TRAY_MENU_CMD.STATUS) return 'status';
+  if (id === TRAY_MENU_CMD.OPEN_SAVES) return 'open_saves';
+  if (id === TRAY_MENU_CMD.OPEN_LOGS) return 'open_logs';
+  if (id === TRAY_MENU_CMD.QUIT) return 'quit';
   return null;
 }
 
@@ -473,6 +502,75 @@ export function computeBannerPosition(workArea, bannerWidth, bannerHeight, margi
 }
 
 /**
+ * 纯函数：计算右下角高风险可点击审批卡片布局（位于 workArea 内，不抢焦点）。
+ */
+export function computeApprovalCardLayout(
+  workArea,
+  goal = '',
+  {
+    width = APPROVAL_CARD_WIDTH,
+    height = APPROVAL_CARD_HEIGHT,
+    margin = 16,
+    maxGoalLength = DEFAULT_MAX_GOAL_LENGTH,
+  } = {}
+) {
+  const pos = computeBannerPosition(workArea, width, height, margin);
+  const padX = 14;
+  const gap = 10;
+  const btnHeight = 30;
+  const btnY = height - btnHeight - 12;
+  const innerW = Math.max(80, width - padX * 2 - gap);
+  const approveW = Math.floor(innerW * 0.52);
+  const rejectW = innerW - approveW;
+  const shortGoal = truncateGoal(goal, maxGoalLength);
+  const title = shortGoal ? `待审批: ${shortGoal}` : 'Flick 高风险操作待审批';
+
+  return {
+    x: pos.x,
+    y: pos.y,
+    width,
+    height,
+    title,
+    exStyle: INTERACTIVE_OVERLAY_EX_STYLE,
+    buttons: [
+      {
+        ...APPROVAL_CARD_ACTIONS[0],
+        x: padX,
+        y: btnY,
+        width: approveW,
+        height: btnHeight,
+      },
+      {
+        ...APPROVAL_CARD_ACTIONS[1],
+        x: padX + approveW + gap,
+        y: btnY,
+        width: rejectW,
+        height: btnHeight,
+      },
+    ],
+  };
+}
+
+/**
+ * 纯函数：根据卡片内局部坐标命中测试高风险审批按钮。
+ */
+export function hitTestApprovalCard(layout, localX, localY) {
+  if (!layout || !Array.isArray(layout.buttons)) return null;
+  if (!Number.isFinite(localX) || !Number.isFinite(localY)) return null;
+  for (const btn of layout.buttons) {
+    if (
+      localX >= btn.x &&
+      localX < btn.x + btn.width &&
+      localY >= btn.y &&
+      localY < btn.y + btn.height
+    ) {
+      return btn.id;
+    }
+  }
+  return null;
+}
+
+/**
  * 创建被控提示器实例。
  * - 启动即尝试注册托盘图标（空闲状态）
  * - setState(state, goal, opts) 驱动状态机并同步托盘、四周边框、光标小圆环、控制者名牌 pill 与审批浮窗
@@ -538,6 +636,7 @@ export function createIndicator({
       : safety && typeof safety.isUserBusy === 'function'
         ? () => safety.isUserBusy()
         : null;
+  let trayOpsActionHandler = null;
   let trayActionHandler =
     typeof onTrayAction === 'function'
       ? onTrayAction
@@ -563,6 +662,9 @@ export function createIndicator({
   let ringHwnd = 0; // 光标圆环分层窗句柄
   let badgeHwnd = 0; // 控制者名牌 pill 分层窗句柄（按需创建）
   let bannerHwnd = 0; // 审批浮窗句柄（仅 approval 按需创建）
+  let bannerInteractive = false;
+  let approvalCardLayout = null;
+  let approvalActionHandler = null;
   let pumpTimer = null;
   let cursorTimer = null;
   let userInputTimer = null;
@@ -619,6 +721,13 @@ export function createIndicator({
     if (!action || action === 'status') {
       return { action, handled: false };
     }
+    if (action === 'open_saves' || action === 'open_logs' || action === 'quit') {
+      if (typeof trayOpsActionHandler === 'function') {
+        safeCall(`onTrayOpsAction(${action})`, () => trayOpsActionHandler(action));
+        return { action, handled: true };
+      }
+      return { action, handled: false };
+    }
     if (typeof trayActionHandler === 'function') {
       safeCall(`onTrayAction(${action})`, () => trayActionHandler(action));
     } else if (action === 'disable') {
@@ -643,6 +752,7 @@ export function createIndicator({
       const items = buildTrayMenuItems(currentState, {
         goal: currentGoal,
         stopReason: currentState === 'stopped' ? readStopReason() : null,
+        includeOps: typeof trayOpsActionHandler === 'function',
       });
       if (!trayHandle || !native || typeof native.showTrayMenu !== 'function') {
         return { intent, items, commandId: 0, action: null, handled: false };
@@ -851,20 +961,37 @@ export function createIndicator({
   function ensureBannerWindow() {
     if (!native || typeof native.createOverlayWindow !== 'function') return;
     if (!bannerHwnd) {
+      const canClick = typeof native.renderPersistPromptOverlay === 'function';
       const hwnd = safeCall('createOverlayWindow(banner)', () =>
-        native.createOverlayWindow({ exStyle: OVERLAY_EX_STYLE })
+        native.createOverlayWindow(
+          canClick
+            ? { exStyle: INTERACTIVE_OVERLAY_EX_STYLE, clickable: true }
+            : { exStyle: OVERLAY_EX_STYLE }
+        )
       );
       if (hwnd) {
         bannerHwnd = hwnd;
+        bannerInteractive = canClick;
         startPumpIfNeeded();
       }
     }
   }
 
   function hideBannerWindow() {
+    approvalCardLayout = null;
     if (bannerHwnd && native && typeof native.hideOverlayWindow === 'function') {
       safeCall('hideOverlayWindow(banner)', () => native.hideOverlayWindow(bannerHwnd));
     }
+  }
+
+  function handleApprovalCardClickInternal(localX, localY) {
+    if (disposed || currentState !== 'approval' || !approvalCardLayout) return null;
+    const action = hitTestApprovalCard(approvalCardLayout, localX, localY);
+    if (!action) return null;
+    if (typeof approvalActionHandler === 'function') {
+      safeCall('onApprovalAction', () => approvalActionHandler(action));
+    }
+    return action;
   }
 
   function hideOverlays() {
@@ -1099,22 +1226,48 @@ export function createIndicator({
 
     if (view.banner.visible) {
       ensureBannerWindow();
-      if (
-        bannerHwnd &&
-        screenInfo &&
-        screenInfo.width > 0 &&
-        screenInfo.height > 0 &&
-        typeof native.renderBannerOverlay === 'function'
-      ) {
-        safeCall('renderBannerOverlay', () =>
-          native.renderBannerOverlay(bannerHwnd, {
-            text: view.banner.text,
-            workArea: screenInfo.workArea ?? {
+      const workArea =
+        screenInfo && screenInfo.width > 0 && screenInfo.height > 0
+          ? (screenInfo.workArea ?? {
               x: screenInfo.x ?? 0,
               y: screenInfo.y ?? 0,
               width: screenInfo.width,
               height: screenInfo.height,
+            })
+          : null;
+      if (
+        bannerHwnd &&
+        workArea &&
+        bannerInteractive &&
+        typeof native.renderPersistPromptOverlay === 'function'
+      ) {
+        const layout = computeApprovalCardLayout(workArea, view.goal, {
+          maxGoalLength,
+        });
+        approvalCardLayout = layout;
+        safeCall('renderPersistPromptOverlay(approval)', () =>
+          native.renderPersistPromptOverlay(bannerHwnd, {
+            x: layout.x,
+            y: layout.y,
+            width: layout.width,
+            height: layout.height,
+            title: layout.title,
+            buttons: layout.buttons,
+            onClick: ({ x, y }) => {
+              handleApprovalCardClickInternal(x, y);
             },
+          })
+        );
+      } else if (
+        bannerHwnd &&
+        workArea &&
+        typeof native.renderBannerOverlay === 'function'
+      ) {
+        approvalCardLayout = null;
+        safeCall('renderBannerOverlay', () =>
+          native.renderBannerOverlay(bannerHwnd, {
+            text: view.banner.text,
+            workArea,
             borderColorRgb: view.banner.borderColorRgb,
             bgColorRgb: view.banner.bgColorRgb,
             textColorRgb: view.banner.textColorRgb,
@@ -1192,6 +1345,22 @@ export function createIndicator({
       trayActionHandler = typeof fn === 'function' ? fn : null;
     },
 
+    setTrayOpsActionHandler(fn) {
+      trayOpsActionHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    setApprovalActionHandler(fn) {
+      approvalActionHandler = typeof fn === 'function' ? fn : null;
+    },
+
+    handleApprovalCardClick(localX, localY) {
+      return handleApprovalCardClickInternal(localX, localY);
+    },
+
+    getApprovalCardLayout() {
+      return approvalCardLayout;
+    },
+
     setStopReasonGetter(fn) {
       stopReasonGetter = typeof fn === 'function' ? fn : null;
     },
@@ -1200,6 +1369,7 @@ export function createIndicator({
       return buildTrayMenuItems(currentState, {
         goal: currentGoal,
         stopReason: currentState === 'stopped' ? readStopReason() : null,
+        includeOps: typeof trayOpsActionHandler === 'function',
       });
     },
 

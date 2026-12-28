@@ -232,6 +232,30 @@ test('loadConfig 支持 DESKTOP_HAND_APP_ALLOWLIST 与 --app-allowlist 及 isPro
   assert.throws(() => parseAppAllowlist(['ok', 42]), /非法 appAllowlist 配置/);
 });
 
+test('loadConfig 支持 DESKTOP_HAND_SAVES_DIR 与 --saves-dir（默认相对 daemonDir/../saves）', () => {
+  const baseEnv = { DESKTOP_HAND_BIND: '127.0.0.1' };
+  const fakeDaemonDir = path.resolve(os.tmpdir(), 'flick-test-root', 'daemon');
+
+  const defCfg = loadConfig({ env: baseEnv, argv: [], daemonDir: fakeDaemonDir });
+  assert.equal(defCfg.savesDir, path.resolve(fakeDaemonDir, '..', 'saves'));
+
+  const envDir = path.resolve(os.tmpdir(), 'flick-env-saves');
+  const envCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_SAVES_DIR: envDir },
+    argv: [],
+    daemonDir: fakeDaemonDir,
+  });
+  assert.equal(envCfg.savesDir, envDir);
+
+  const cliDir = path.resolve(os.tmpdir(), 'flick-cli-saves');
+  const cliCfg = loadConfig({
+    env: { ...baseEnv, DESKTOP_HAND_SAVES_DIR: envDir },
+    argv: ['--saves-dir', cliDir],
+    daemonDir: fakeDaemonDir,
+  });
+  assert.equal(cliCfg.savesDir, cliDir);
+});
+
 test('loadOrCreateToken 首次生成并持久化，再次读取保持不变；rotateToken 轮换并保留权限', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dh-token-'));
   try {
