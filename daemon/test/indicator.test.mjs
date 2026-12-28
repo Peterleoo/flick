@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTrayMenuItems,
+  computeApprovalCardLayout,
   computeBannerPosition,
   computeBorderRects,
   computeControllerBadgeRect,
@@ -20,8 +21,10 @@ import {
   DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
   formatBannerText,
   formatTrayTooltip,
+  hitTestApprovalCard,
   INDICATOR_COLORS,
   INDICATOR_STATES,
+  INTERACTIVE_OVERLAY_EX_STYLE,
   mapTrayIconEvent,
   mapTrayMenuCommand,
   MAX_CONTROLLER_NAME_LENGTH,
@@ -1291,6 +1294,131 @@ test('托盘右键菜单与左键双击动作映射：查看状态、一键禁�
     assert.equal(safety.getStopReason(), null);
     assert.equal(indicator.getState().state, 'idle');
   } finally {
+    indicator.dispose();
+  }
+});
+
+test('高风险审批可点击直批卡：不抢焦点渲染双按钮，端到端原地点击批准与拒绝', async () => {
+  const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+  const layout = computeApprovalCardLayout(workArea, '关闭记事本');
+  assert.equal(layout.exStyle, INTERACTIVE_OVERLAY_EX_STYLE);
+  assert.equal(layout.buttons.length, 2);
+  assert.equal(layout.buttons[0].id, 'approve');
+  assert.equal(layout.buttons[1].id, 'reject');
+  assert.equal(
+    hitTestApprovalCard(layout, layout.buttons[0].x + 5, layout.buttons[0].y + 5),
+    'approve'
+  );
+  assert.equal(
+    hitTestApprovalCard(layout, layout.buttons[1].x + 5, layout.buttons[1].y + 5),
+    'reject'
+  );
+  assert.equal(hitTestApprovalCard(layout, 0, 0), null);
+
+  let renderedCard = null;
+  let closedTargets = [];
+  const winInfo = {
+    hwnd: 500,
+    pid: 99,
+    title: 'Notepad',
+    process: 'notepad.exe',
+    rect: { x: 0, y: 0, width: 800, height: 600 },
+  };
+  const uiStub = createNativeIndicatorStub();
+  const native = {
+    ...uiStub.native,
+    renderPersistPromptOverlay: (hwnd, opts) => {
+      renderedCard = { hwnd, ...opts };
+      return true;
+    },
+    getTickCount: () => 50000,
+    getLastInputTime: () => 1000,
+    isKeyDown: () => false,
+    wasKeyPressed: () => false,
+    getForegroundWindow: () => winInfo,
+    getFocusedWindow: () => ({ hwnd: 500, hwndActive: 500, hwndFocus: 501 }),
+    getWindowInfo: (h) => (h === 500 ? winInfo : null),
+    listWindows: () => [winInfo],
+    focusWindow: () => true,
+    closeWindow: (hwnd) => {
+      closedTargets.push(hwnd);
+      return true;
+    },
+    getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+    sendInputs: (inputs) => inputs.length,
+  };
+
+  const indicator = createIndicator({
+    native,
+    indicatorIdleTimeoutMs: 0,
+    cursorPollIntervalMs: 0,
+    userInputPollIntervalMs: 0,
+    pumpIntervalMs: 0,
+  });
+  const safety = new SafetyManager({ native, indicator });
+  const uia = { snapshot: () => ({ controls: [], truncated: false }) };
+  const observer = createObserver({ native, uia, safety });
+  const injector = createInjector({ native, safety, sleepFn: async () => {} });
+  const actRunner = createActRunner({
+    observer,
+    injector,
+    safety,
+    native,
+    indicator,
+    sleepFn: async () => {},
+  });
+  const windowManager = createWindowManager({ native, safety, observer });
+  const token = 'test-approval-card-token-123456';
+  const server = createDaemonServer({
+    token,
+    safety,
+    observer,
+    actRunner,
+    windowManager,
+    indicator,
+  });
+
+  const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. 触发 window:close 202 挂起 -> 渲染可点击审批卡
+    const res1 = await fetch(`${baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'close', target: '500:99' }),
+    });
+    assert.equal(res1.status, 202);
+    assert.equal(safety.pendingCount(), 1);
+    assert.ok(renderedCard, '应通过 renderPersistPromptOverlay 渲染审批卡');
+    assert.equal(renderedCard.buttons[0].id, 'approve');
+
+    // 原地点击「拒绝」按钮 -> 待审批清空，未执行 close
+    const rejectBtn = renderedCard.buttons[1];
+    renderedCard.onClick({ x: rejectBtn.x + 5, y: rejectBtn.y + 5 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(safety.pendingCount(), 0);
+    assert.equal(closedTargets.length, 0);
+
+    // 2. 再次触发挂起，原地点击「批准执行」按钮 -> 校验通过并原地执行 close
+    const res2 = await fetch(`${baseUrl}/v1/window`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ op: 'close', target: '500:99' }),
+    });
+    assert.equal(res2.status, 202);
+    assert.equal(safety.pendingCount(), 1);
+    const approveBtn = renderedCard.buttons[0];
+    renderedCard.onClick({ x: approveBtn.x + 5, y: approveBtn.y + 5 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(safety.pendingCount(), 0);
+    assert.deepEqual(closedTargets, [500]);
+  } finally {
+    await new Promise((r) => server.close(r));
     indicator.dispose();
   }
 });

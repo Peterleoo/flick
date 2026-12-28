@@ -863,6 +863,17 @@ export class SafetyManager {
   }
 
   /**
+   * 获取最近一条待审批记录的 batchId（供桌面审批卡片直批使用）。
+   */
+  getLatestPendingBatchId() {
+    let latest = null;
+    for (const batchId of this.pendingApprovals.keys()) {
+      latest = batchId;
+    }
+    return latest;
+  }
+
+  /**
    * 标记一次合成输入开始/结束，用于区分合成事件与用户手动操作。
    */
   markSyntheticStart(tick = this._getTick()) {
