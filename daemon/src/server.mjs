@@ -4,6 +4,7 @@ import { getDisplayInfo } from './capture.mjs';
 import { assertAllowedBindAddress, DAEMON_VERSION, rotateToken } from './config.mjs';
 import { CONTROLLER_HEADER_NAME, normalizeControllerName } from './indicator.mjs';
 import { verifyBearerToken } from './safety.mjs';
+import { displayOff } from './display.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1MB
 
@@ -318,6 +319,13 @@ export function createDaemonServer({
         const body = await readJsonBody(req);
         const result = await drawManager.save(body, { source: 'api' });
         sendJson(res, result.statusCode, result.body);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/display/off') {
+        await readJsonBody(req);
+        const out = displayOff();
+        sendJson(res, out.ok ? 200 : 500, { ...out, locked: false });
         return;
       }
 

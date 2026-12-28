@@ -540,6 +540,10 @@ class DesktopHandClient:
         """从急停状态恢复。"""
         return self._request("POST", "/v1/resume", {})
 
+    def display_off(self):
+        """只熄屏不锁屏（SC_MONITORPOWER），动鼠标/按键唤醒回桌面。"""
+        return self._request("POST", "/v1/display/off", {})
+
     def rotate_token(self):
         """轮换 daemon Bearer token（需现 token 鉴权）。
 
