@@ -6,7 +6,28 @@ import { sanitizeControl } from './safety.mjs';
 
 export const DEFAULT_MAX_NODES = 120;
 export const MAX_NODES_LIMIT = 400;
-export const DEFAULT_TIME_BUDGET_MS = 150;
+export const DEFAULT_TIME_BUDGET_MS = 250;
+
+// 无名结构容器噪音集合：无 name、未获焦且非密码控件时跳过上报，但仍展开其子节点
+export const NOISE_CONTAINER_ROLES = new Set([
+  'pane',
+  'group',
+  'custom',
+  'separator',
+  'thumb',
+  'scrollbar',
+]);
+
+/**
+ * 判断 UIA 节点是否为无意义的空结构容器噪音。
+ */
+export function isNoisyEmptyContainer(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.focused || node.sensitive || node.isPassword) return false;
+  const name = typeof node.name === 'string' ? node.name.trim() : '';
+  if (name.length > 0) return false;
+  return NOISE_CONTAINER_ROLES.has(String(node.role ?? '').toLowerCase());
+}
 
 // UIA 属性 ID（CacheRequest 仅缓存结构与状态属性，绝不缓存 Name 与 Value）
 export const UIA_PROP = Object.freeze({
@@ -372,16 +393,17 @@ export function createUiaProvider() {
                   name = readBstr(bstrOut[0]);
                 }
               }
-              controls.push(
-                normalizeUiaNode({
-                  controlType,
-                  name,
-                  rect: { x: rect.left, y: rect.top, width, height },
-                  enabled,
-                  focused,
-                  isPassword,
-                })
-              );
+              const normalized = normalizeUiaNode({
+                controlType,
+                name,
+                rect: { x: rect.left, y: rect.top, width, height },
+                enabled,
+                focused,
+                isPassword,
+              });
+              if (!isNoisyEmptyContainer(normalized)) {
+                controls.push(normalized);
+              }
             }
 
             // 展开子节点
