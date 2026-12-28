@@ -31,10 +31,10 @@ agent 侧：`helper/desktop_hand.py` 直接 import 或命令行 `status|observe|
 
 Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，完全鼠标穿透、不抢焦点、不进任务栏、不修改系统光标；Win32 绘制异常只记日志不阻塞主流程）：
 
-- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲/空闲保持/退让绿 / 执行蓝 / 待审批橙 / 急停红）；支持**右键菜单**（顶部只读显示当前状态 +「禁用 Flick（急停）」/「启用 Flick（恢复）」一键切换）与**左键双击**直接切换禁用/启用。
+- **系统托盘图标**：启动常驻，随状态切换颜色与 tooltip（空闲/空闲保持/退让绿 / 执行蓝 / 待审批橙 / 急停红）；支持**右键菜单**（顶部只读显示当前状态 +「禁用 Flick（急停）」/「启用 Flick（恢复）」一键切换 + 打开标注保存目录 / 打开动作日志目录 / 退出 Flick）与**左键双击**直接切换禁用/启用。日常可双击 `deploy/start-silent.vbs` 无黑框后台常驻。
 - **屏幕四周常显彩色边框 + 光标旁小圆环（带四角星芒图标）**：
   - 小圆环直径 **36px**（半径 18px，透明底预乘 BGRA），环内居中绘制清晰的白色四角星芒小图标，完全鼠标穿透不挡操作；圆环中心位于光标右方（偏移 = 环半径 + 14px）与光标不重叠，40ms 轮询跟随（仅位置变化时轻量 `SetWindowPos` 移动），贴近屏幕右边缘时自动翻到光标左侧避免出屏；
-  - 状态配色：`acting`（执行蓝）、`idle-keep`（空闲浅蓝）、`approval`（审批橙，同时在右下角避开任务栏显示审批浮窗 `待审批: <goal> · 按 Esc 急停`）；
+  - 状态配色：`acting`（执行蓝）、`idle-keep`（空闲浅蓝）、`approval`（审批橙，同时在右下角避开任务栏弹出**不抢焦点的可点击审批卡**，支持原地一键「批准执行 / 拒绝 (Esc)」无需切回聊天窗）；
   - `stopped`（禁用/急停）：**屏幕提示全隐**（四周框、圆环、名牌、浮窗与屏幕标注全部隐藏），仅保留系统托盘**红点**与急停 tooltip，直至托盘启用或 `/v1/resume` 恢复；
   - `idle`（空闲）：仅托盘绿点，隐藏四周框、圆环与控制者名牌；
   - `idle-keep`（会话空闲保持）：单批动作结束或 `observe` 后保持浅蓝边框、小圆环与控制者名牌（托盘切空闲绿），默认持续 **30 秒**；期间有新动作自动重置计时，超时后边框、圆环与名牌一起消失。
@@ -175,7 +175,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
 ## 安全闸
 
 - **防错执行闸（`expect` 上下文断言）**：`POST /v1/act`（及 `helper/desktop_hand.py` 的 `act(..., expect=...)`、MCP `flick_act`）支持可选 `expect: { windowTitleIncludes?, processName?, controlNameIncludes? }`。执行前（高风险挂起判断之前，`dryRun` 时也会核对）自动做一次前台窗口 `observe` 校验：`windowTitleIncludes` 大小写不敏感子串匹配标题、`processName` 大小写不敏感匹配进程名（容忍 `.exe` 后缀差异）、`controlNameIncludes` 核对前台控件树存在对应名称控件。任一不符整批中止、零步执行，返回 `HTTP 409` `{ ok: false, contextMismatch: true, error, expected, actual }` 并记录脱敏日志（`result: "context_mismatch"`）；`dryRun` 时返回 `expectCheck: { ok, actual }` 并保留完整风险汇报。Python helper 遇到 `409 contextMismatch` 与 `202` 一样原样返回 dict 不抛错。不传 `expect` 时行为保持不变。派单防错规范与示例见 [docs/派单模板.md](docs/派单模板.md)。
-- **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
+- **高风险整批挂起**：目标控件名命中发送/删除/付款/支付/提交等关键词、window close、点击窗口关闭/退出按钮、`Alt+F4` 快捷键、文件管理器 delete 键，整批返回 202 挂起、不执行任何一步，批准后才执行；调用方只能显式升级风险、不能降级。
 - **审批绑定与短时过期**：创建待审批批次时自动记录绑定快照——`actionsHash`（动作摘要规范化 JSON 的 SHA-256）、前台窗口（`hwnd`/`pid`/`title`/`processName`）、焦点控件（`name`/`role`/`rect`，如有；密码控件名已脱敏）、`controlsHash`（前台控件 `name+role+rect` 规范化 SHA-256）、`createdAt` 与 `expiresAt`（默认 120 秒，可通过 `DESKTOP_HAND_APPROVAL_TTL_MS` 或 `--approval-ttl-ms` 配置 `approvalTtlMs`）。调用 `/v1/approve` 批准（`approve: true`）时强制核验：未过期、当前前台窗口 `hwnd/pid` 一致、焦点控件 `name+role` 相同且 `rect` 容差 ≤ 4px；任一不符立即作废该审批（从待审批队列移除、恢复被控提示）、零步执行，返回 `HTTP 409` `{ ok: false, approvalInvalid: true, reason: 'expired' | 'window_changed' | 'focus_changed', error }` 并写入动作日志。拒绝（`approve: false`）行为不变；Python helper 收到 `409 approvalInvalid` 原样返回 dict 不抛错，MCP `flick_approve` 格式化输出作废原因。
 - **多重停法冗余（急停与恢复）**：
   - **Esc 单键急停**：后台 50ms 轮询物理 `Esc`（查 `GetAsyncKeyState` 高低位，短按也能捕获，记 `stopReason: "esc_emergency_stop"`）。

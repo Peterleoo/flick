@@ -90,11 +90,12 @@ Set-Content -Path "$env:USERPROFILE\.config\flick\token" -Value "<你的配对to
 
 | 工具名 | 对应 daemon API | 风险与安全语义 |
 | --- | --- | --- |
-| `flick_status` | `GET /v1/status` | 只读低风险：查看版本、忙碌/急停状态、待审批数与运行时长 |
-| `flick_observe` | `POST /v1/observe` | 只读低风险：获取 UIA 控件树（密码控件脱敏），可选附带 PNG 截图 |
-| `flick_act` | `POST /v1/act` | 批量执行键鼠动作（≤32 步）；高风险整批返回 202 挂起并提示 `batchId`，**绝不自动批准** |
+| `flick_status` | `GET /v1/status` | 只读低风险：查看版本、忙碌/急停状态、待审批数、显示校准与运行时长 |
+| `flick_observe` | `POST /v1/observe` | 只读低风险：获取 UIA 控件树（自动过滤无名空容器，支持 `interactiveOnly` / `nameContains`，密码控件脱敏），可选附带 PNG 截图 |
+| `flick_act` | `POST /v1/act` | 批量执行键鼠动作（≤32 步，支持 `expect` 上下文断言与动作后短 settle）；高风险整批返回 202 挂起并提示 `batchId`，**绝不自动批准** |
 | `flick_window` | `POST /v1/window` | 窗口 `list`/`focus`/`launch`/`close`；`close` 高风险返回 202 挂起待审批 |
-| `flick_approve` | `POST /v1/approve` | 人工确认后按 `batchId` 与 `approved`（`true`/`false`）批准或拒绝挂起批次 |
+| `flick_approve` | `POST /v1/approve` | 人工确认后按 `batchId` 与 `approved`（`true`/`false`）批准或拒绝挂起批次（也可在桌面右下角审批卡原地点击） |
+| `flick_draw` | `POST /v1/draw*` | 屏幕透明叠加标注（`draw` / `measure` / `save` / `clear`），支持平滑铅笔动画与 `persist` 常驻保存 |
 | `flick_stop` | `POST /v1/stop` | 远程急停（直通 daemon），立即中止当前批并置急停状态 |
 | `flick_resume` | `POST /v1/resume` | 解除急停状态（直通 daemon） |
 
