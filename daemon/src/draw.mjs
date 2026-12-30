@@ -1325,17 +1325,15 @@ export function computeDrawBounds(shapes, { clipRect = null } = {}) {
   return { x: left, y: top, width, height };
 }
 
-const NATIVE_DRAW_TEXT_MIN_WIDTH_RATIO = 0.6;
-
 /**
- * 校验 native measure / rasterize 返回尺寸是否合理：
- * - height 必须与纯公式行高一致；
- * - width 不得明显小于 fallback 估宽的 60%。
+ * 校验 native measure 返回尺寸是否合理：
+ * 仅校验 width/height 为正有限数且 height 与纯公式行高一致；
+ * width 不再作为丢弃条件，避免比例字体窄字符或中英混排被误杀回退到 5x7 估宽。
  */
-function isNativeDrawTextDimsReasonable(
+function isNativeDrawTextMeasureHeightValid(
   dims,
   fallback,
-  { maxWidth = MAX_DRAW_CANVAS_DIM, maxHeight = MAX_DRAW_CANVAS_DIM } = {}
+  { maxHeight = MAX_DRAW_CANVAS_DIM } = {}
 ) {
   if (
     !dims ||
@@ -1349,13 +1347,70 @@ function isNativeDrawTextDimsReasonable(
   ) {
     return false;
   }
-  const maxW = Math.max(1, Math.floor(maxWidth));
   const maxH = Math.max(1, Math.floor(maxHeight));
   const expectedHeight = Math.min(maxH, fallback.height);
-  const minValidWidth = Math.min(maxW, fallback.width) * NATIVE_DRAW_TEXT_MIN_WIDTH_RATIO;
-  const w = Math.ceil(dims.width);
   const h = Math.ceil(dims.height);
-  return h === expectedHeight && w >= minValidWidth;
+  return h === expectedHeight;
+}
+
+/**
+ * 纯函数：将 native 栅格化文字掩码的高度垂直居中 pad 或 crop 到目标公式高度，
+ * width 严格保留 native 原宽度，永不丢弃 native 字形像素。
+ */
+export function normalizeDrawTextMaskHeight(raster, targetHeight) {
+  if (
+    !raster ||
+    !raster.mask ||
+    !Number.isInteger(raster.width) ||
+    !Number.isInteger(raster.height) ||
+    raster.width <= 0 ||
+    raster.height <= 0 ||
+    raster.mask.length < raster.width * raster.height
+  ) {
+    return null;
+  }
+  const srcW = raster.width;
+  const srcH = raster.height;
+  const dstH = Math.max(1, Math.min(MAX_DRAW_CANVAS_DIM, Math.floor(targetHeight)));
+  if (srcH === dstH) {
+    return raster;
+  }
+
+  const srcMask = raster.mask;
+  const dstMask = new Uint8Array(srcW * dstH);
+  if (srcH < dstH) {
+    const padTop = Math.floor((dstH - srcH) / 2);
+    if (typeof srcMask.subarray === 'function') {
+      dstMask.set(srcMask.subarray(0, srcW * srcH), padTop * srcW);
+    } else {
+      for (let sy = 0; sy < srcH; sy++) {
+        const srcOff = sy * srcW;
+        const dstOff = (padTop + sy) * srcW;
+        for (let x = 0; x < srcW; x++) {
+          dstMask[dstOff + x] = srcMask[srcOff + x];
+        }
+      }
+    }
+  } else {
+    const cropTop = Math.floor((srcH - dstH) / 2);
+    if (typeof srcMask.subarray === 'function') {
+      dstMask.set(srcMask.subarray(cropTop * srcW, (cropTop + dstH) * srcW), 0);
+    } else {
+      for (let dy = 0; dy < dstH; dy++) {
+        const srcOff = (cropTop + dy) * srcW;
+        const dstOff = dy * srcW;
+        for (let x = 0; x < srcW; x++) {
+          dstMask[dstOff + x] = srcMask[srcOff + x];
+        }
+      }
+    }
+  }
+
+  return {
+    width: srcW,
+    height: dstH,
+    mask: dstMask,
+  };
 }
 
 /**
@@ -1386,7 +1441,8 @@ export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE)
 
 /**
  * 测量标注文字实际像素宽高：优先走与渲染相同的 native GDI 测宽路径，
- * 并对返回值做合理性校验（height 与公式不一致或 width 小于 fallback 估宽 60% 时丢弃走按请求 fontSize 的 fallback）。
+ * 仅校验 height 与纯公式行高一致性（width 不再作为丢弃条件），
+ * 仅当无 GDI、native 抛错/返回空或 height 与公式不一致时走按请求 fontSize 的 fallback。
  */
 export function measureDrawText(
   text,
@@ -1407,7 +1463,7 @@ export function measureDrawText(
   if (native && typeof native.measureDrawText === 'function') {
     try {
       const m = native.measureDrawText({ text, fontSize: fs, maxWidth, maxHeight });
-      if (isNativeDrawTextDimsReasonable(m, fb, { maxWidth, maxHeight })) {
+      if (isNativeDrawTextMeasureHeightValid(m, fb, { maxHeight })) {
         return {
           width: Math.ceil(m.width),
           height: Math.ceil(m.height),
@@ -2074,7 +2130,11 @@ function drawTextOnBuffer(
     : Math.max(1, height - Math.max(0, ly));
 
   const requestedFontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
-  const fbDims = measureFallbackDrawText(shape.text, requestedFontSize);
+  const lineCount = Math.max(1, String(shape.text ?? '').split(/\r?\n/).length);
+  const formulaHeight = Math.min(
+    MAX_DRAW_CANVAS_DIM,
+    Math.max(1, lineCount * computeDrawTextLineHeight(requestedFontSize))
+  );
   let raster = null;
   if (typeof textRasterizer === 'function') {
     try {
@@ -2087,14 +2147,21 @@ function drawTextOnBuffer(
       raster = null;
     }
   }
-  const rasterValid =
+  const hasNativeMask = Boolean(
     raster &&
-    raster.mask &&
-    Number.isInteger(raster.width) &&
-    Number.isInteger(raster.height) &&
-    isNativeDrawTextDimsReasonable(raster, fbDims) &&
-    raster.mask.length >= raster.width * raster.height;
-  if (!rasterValid) {
+      raster.mask &&
+      Number.isInteger(raster.width) &&
+      Number.isInteger(raster.height) &&
+      raster.width > 0 &&
+      raster.height > 0 &&
+      raster.mask.length >= raster.width * raster.height
+  );
+  if (hasNativeMask) {
+    // 永不因 dims 不一致丢弃 native 掩码（含非 ASCII 文本时绝不误走 5x7 fallback）：
+    // width 以 native 为准，height 与公式不一致时垂直居中 pad/crop 到公式高度。
+    raster = normalizeDrawTextMaskHeight(raster, formulaHeight);
+  } else {
+    // 仅在无 GDI / native 返回 null 或抛错时兜底走内置 5x7 fallback
     raster = rasterizeFallbackDrawTextMask(shape.text, requestedFontSize);
   }
   if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) return;
