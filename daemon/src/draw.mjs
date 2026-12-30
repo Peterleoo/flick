@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodePngFromBgra } from './capture.mjs';
+import { BUILD_ID } from './build.mjs';
 import {
   DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
   INTERACTIVE_OVERLAY_EX_STYLE,
@@ -611,7 +612,12 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       throw new DrawValidationError(`第 ${index} 个 text 图形缺少非空 text`, { index });
     }
     const fontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
-    const measured = measureTextFn(shape.text, fontSize);
+    let measured = null;
+    try {
+      measured = measureTextFn(shape.text, fontSize);
+    } catch {
+      measured = null;
+    }
     const measuredWidth =
       measured && isFiniteNum(measured.width) && measured.width > 0
         ? Math.ceil(measured.width)
@@ -646,7 +652,12 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       }
       const fontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
       const padding = parseRectPadding(shape.padding, `第 ${index} 个 rect 图形 padding`);
-      const measured = measureTextFn(shape.text, fontSize);
+      let measured = null;
+      try {
+        measured = measureTextFn(shape.text, fontSize);
+      } catch {
+        measured = null;
+      }
       const textWidth =
         measured && isFiniteNum(measured.width) && measured.width > 0
           ? Math.ceil(measured.width)
@@ -2026,11 +2037,12 @@ function drawTextOnBuffer(
     ? Math.max(1, Math.min(height - Math.max(0, ly), clipLocalRect.bottom - ly))
     : Math.max(1, height - Math.max(0, ly));
 
+  const requestedFontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
   let raster = null;
   if (typeof textRasterizer === 'function') {
     try {
       raster = textRasterizer(shape.text, {
-        fontSize: shape.fontSize,
+        fontSize: requestedFontSize,
         maxWidth,
         maxHeight,
       });
@@ -2039,7 +2051,7 @@ function drawTextOnBuffer(
     }
   }
   if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) {
-    raster = rasterizeFallbackDrawTextMask(shape.text, shape.fontSize);
+    raster = rasterizeFallbackDrawTextMask(shape.text, requestedFontSize);
   }
   if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) return;
 
@@ -3281,6 +3293,7 @@ export function createDrawManager({
         statusCode: 200,
         body: {
           ok: true,
+          build: BUILD_ID,
           id,
           persist: isPersist,
           ttlMs: effectiveTtlMs,

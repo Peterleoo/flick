@@ -17,7 +17,7 @@ agent 侧 helper (Python) ──Tailscale 私网──> Windows daemon (Node + k
 - **helper/**：agent 侧 Python 客户端，经隧道代理连 daemon；token 读环境变量 `FLICK_TOKEN` 或 `~/.config/flick/token`，目标地址读 `FLICK_TARGET_HOST`。
 - **deploy/**：Windows 侧一键启动脚本与部署说明。
 
-API：`GET /v1/status`、`GET /v1/log/verify`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`（支持 `persist`）、`/v1/draw/measure`、`/v1/draw/save`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。
+API：`GET /v1/status`、`GET /v1/log/verify`、`POST /v1/observe`、`/v1/act`（≤32 步批量，waitFor 本地轮询，控件编号执行前复核、位移按 name+role 重定位，dryRun）、`/v1/approve`、`/v1/window`（list/focus/launch/close）、`/v1/draw`（支持 `persist`）、`/v1/draw/measure`、`/v1/draw/save`、`/v1/draw/clear`、`/v1/stop`、`/v1/resume`、`/v1/token/rotate`（需现 token 鉴权）。`GET /v1/status` 与 `POST /v1/draw` 响应均带 `build` 构建标识（`daemon/src/build.mjs` 中的 `BUILD_ID`），便于真机核对实际加载的 daemon 版本。
 
 ## 安装
 

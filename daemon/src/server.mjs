@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { getDisplayInfo } from './capture.mjs';
+import { BUILD_ID } from './build.mjs';
 import { assertAllowedBindAddress, DAEMON_VERSION, rotateToken } from './config.mjs';
 import { CONTROLLER_HEADER_NAME, normalizeControllerName } from './indicator.mjs';
 import { verifyBearerToken } from './safety.mjs';
@@ -58,6 +59,7 @@ export function createDaemonServer({
   rotateTokenFn = null,
   elevated = false,
   version = DAEMON_VERSION,
+  build = BUILD_ID,
   safety,
   observer,
   actRunner,
@@ -218,6 +220,7 @@ export function createDaemonServer({
         sendJson(res, 200, {
           ok: true,
           version,
+          build,
           busy,
           stopped,
           stopReason,
@@ -320,7 +323,11 @@ export function createDaemonServer({
         const body = await readJsonBody(req);
         const controller = extractControllerHeader(req);
         const result = await drawManager.draw(body, { controller });
-        sendJson(res, result.statusCode, result.body);
+        const responseBody =
+          result.body && typeof result.body === 'object' && !Array.isArray(result.body)
+            ? { ...result.body, build }
+            : result.body;
+        sendJson(res, result.statusCode, responseBody);
         return;
       }
 
@@ -402,7 +409,8 @@ export function createDaemonServer({
 }
 
 /**
- * 绑定并监听 HTTP 服务：强制校验 bind 地址，拒绝 0.0.0.0 与公网地址。
+ * 绑定并监听 HTTP 服务：强制校验 bind 地址，拒绝 0.0.0.0 与公网地址；
+ * 启用 exclusive: true 独占端口，避免同端口多实例共存应答。
  */
 export function listenDaemonServer(server, { bind, port }) {
   assertAllowedBindAddress(bind);
@@ -417,6 +425,6 @@ export function listenDaemonServer(server, { bind, port }) {
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(port, bind);
+    server.listen({ host: bind, port, exclusive: true });
   });
 }

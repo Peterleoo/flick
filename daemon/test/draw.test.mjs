@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { BUILD_ID } from '../src/build.mjs';
 import {
   buildDrawPixelsBGRA,
   computeDrawBounds,
@@ -3247,5 +3248,118 @@ test('draw 增量逐字递增回归：逐字增加中英文与 π√ 时 measure
     assert.equal(fbHeights.size, 1, '回退 5x7 路径逐字增量高度也应恒定不变');
   } finally {
     drawManager.dispose();
+  }
+});
+
+test('fallback 不降字号：native measure/rasterize 抛错或返回 null 时仍按请求 fontSize=40 计算，不回退到默认 18', () => {
+  const sampleText = 'Hello 世界 123';
+  const reqFontSize = 40;
+  const expected40 = measureFallbackDrawText(sampleText, reqFontSize);
+  const default18 = measureFallbackDrawText(sampleText, 18);
+  assert.notEqual(expected40.height, default18.height, '前提：fontSize=40 与 18 的 fallback 高度必须不同');
+  assert.notEqual(expected40.width, default18.width, '前提：fontSize=40 与 18 的 fallback 宽度必须不同');
+  assert.equal(default18.height, 20);
+  assert.equal(expected40.height, 42);
+
+  // 1. measureDrawText: native.measureDrawText 抛错与返回 null 均按请求 fontSize=40 回退
+  const throwingNative = {
+    measureDrawText() {
+      throw new Error('simulated GDI GetDC failure');
+    },
+  };
+  const nullNative = {
+    measureDrawText() {
+      return null;
+    },
+  };
+  const invalidNative = {
+    measureDrawText() {
+      return { width: 0, height: 0 };
+    },
+  };
+
+  for (const [label, nativeStub] of [
+    ['抛错', throwingNative],
+    ['返回 null', nullNative],
+    ['返回零尺寸', invalidNative],
+  ]) {
+    const m = measureDrawText(sampleText, reqFontSize, { native: nativeStub });
+    assert.equal(m.fontSize, reqFontSize, `native ${label} 时返回 fontSize 必须为 40`);
+    assert.equal(m.height, expected40.height, `native ${label} 时 height 必须等于 fontSize=40 的回退值`);
+    assert.notEqual(m.height, default18.height, `native ${label} 时绝不可降字号到 18 (height=20)`);
+    assert.equal(m.width, expected40.width, `native ${label} 时 width 必须等于 fontSize=40 的回退值`);
+  }
+
+  // 2. drawManager.draw + renderDrawOverlay：native measure 与 rasterize 同时抛错/返回 null 时不降字号
+  for (const mode of ['throw', 'null']) {
+    const nativeStub = {
+      getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+      createOverlayWindow: () => 999,
+      hideOverlayWindow: () => true,
+      destroyOverlayWindow: () => true,
+      pumpMessages: () => {},
+      measureDrawText() {
+        if (mode === 'throw') throw new Error('intermittent GDI measure error');
+        return null;
+      },
+      renderDrawOverlay(_hwnd, { renderPixels }) {
+        const failingRasterizer = () => {
+          if (mode === 'throw') throw new Error('intermittent GDI rasterize error');
+          return null;
+        };
+        const buf = renderPixels(failingRasterizer);
+        assert.ok(Buffer.isBuffer(buf) && buf.length > 0);
+        return true;
+      },
+    };
+
+    const drawManager = createDrawManager({ native: nativeStub });
+    try {
+      // text 图形
+      const rText = drawManager.draw({
+        id: `fallback_text_${mode}`,
+        shapes: [{ type: 'text', x: 100, y: 100, text: sampleText, fontSize: reqFontSize }],
+      });
+      assert.equal(rText.statusCode, 200);
+      assert.equal(rText.body.build, BUILD_ID);
+      assert.equal(rText.body.texts.length, 1);
+      assert.equal(rText.body.texts[0].fontSize, reqFontSize);
+      assert.equal(
+        rText.body.texts[0].height,
+        expected40.height,
+        `text rasterize ${mode} 回退高度应等于 fontSize=40 的值`
+      );
+      assert.notEqual(
+        rText.body.texts[0].height,
+        default18.height,
+        `text rasterize ${mode} 回退绝不可等于 fontSize=18 的值`
+      );
+      assert.equal(rText.body.texts[0].width, expected40.width);
+
+      // rect label 模式
+      const rLabel = drawManager.draw({
+        id: `fallback_label_${mode}`,
+        shapes: [
+          {
+            type: 'rect',
+            x: 100,
+            y: 200,
+            text: sampleText,
+            padding: 8,
+            fontSize: reqFontSize,
+            fill: '#2563eb',
+          },
+        ],
+      });
+      assert.equal(rLabel.statusCode, 200);
+      assert.equal(rLabel.body.build, BUILD_ID);
+      assert.equal(rLabel.body.texts[0].fontSize, reqFontSize);
+      assert.equal(rLabel.body.texts[0].height, expected40.height);
+      assert.notEqual(rLabel.body.texts[0].height, default18.height);
+      assert.equal(rLabel.body.texts[0].width, expected40.width);
+      assert.equal(rLabel.body.texts[0].rect.height, expected40.height + 16);
+    } finally {
+      drawManager.dispose();
+    }
   }
 });

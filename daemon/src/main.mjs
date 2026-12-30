@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BUILD_ID } from './build.mjs';
 import { loadConfig, loadOrCreateToken } from './config.mjs';
 import { createNative } from './native.mjs';
 import { createUiaProvider } from './uia.mjs';
@@ -18,6 +19,42 @@ import { createDaemonServer, listenDaemonServer } from './server.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DAEMON_DIR = path.resolve(__dirname, '..');
+
+/**
+ * 单实例守卫监听包装：捕获 listen 错误，EADDRINUSE 时明确报错、释放资源并以非零码退出，绝不与旧进程共存应答。
+ */
+export async function listenWithSingleInstanceGuard(
+  server,
+  {
+    bind,
+    port,
+    logger = console,
+    cleanup = () => {},
+    exit = (code) => process.exit(code),
+  }
+) {
+  try {
+    return await listenDaemonServer(server, { bind, port });
+  } catch (err) {
+    try {
+      cleanup();
+    } catch {
+      // 忽略清理异常，优先确保退出
+    }
+    if (err?.code === 'EADDRINUSE') {
+      logger.error(
+        `[desktop-hand] 单实例守卫触发 (EADDRINUSE)：${bind}:${port} 已被占用，疑似已有旧 daemon 进程运行。拒绝与旧进程共存应答，请先结束旧进程后再启动。`
+      );
+      exit(1);
+      return null;
+    }
+    logger.error(
+      `[desktop-hand] HTTP 监听失败 (${bind}:${port}, ${err?.code ?? 'UNKNOWN'}): ${err instanceof Error ? err.message : String(err)}`
+    );
+    exit(1);
+    return null;
+  }
+}
 
 async function main() {
   // 1. 读取并严格校验配置（bind 只许 100.64.0.0/10 或 127.0.0.1）
@@ -84,6 +121,7 @@ async function main() {
     tokenFile,
     elevated,
     version: config.version,
+    build: BUILD_ID,
     safety,
     observer,
     actRunner,
@@ -93,15 +131,39 @@ async function main() {
     native,
   });
 
-  const addr = await listenDaemonServer(server, {
+  const cleanupResources = () => {
+    safety.unregisterEmergencyHotKey();
+    safety.stopEscPolling();
+    drawManager.dispose();
+    indicator.dispose();
+    try {
+      server.close();
+    } catch {
+      // ignore
+    }
+  };
+
+  const addr = await listenWithSingleInstanceGuard(server, {
     bind: config.bind,
     port: config.port,
+    cleanup: cleanupResources,
+  });
+  if (!addr) return;
+
+  server.on('error', (err) => {
+    console.error(
+      `[desktop-hand] HTTP 服务异常 (${err?.code ?? 'UNKNOWN'}): ${err instanceof Error ? err.message : String(err)}`
+    );
+    if (err?.code === 'EADDRINUSE') {
+      cleanupResources();
+      process.exit(1);
+    }
   });
   safety.startEscPolling(50);
   const hotkeyRes = safety.registerEmergencyHotKey();
 
   // 控制台仅打印一次配对信息；token 绝不写入日志文件
-  console.log(`[desktop-hand] daemon v${config.version} 已启动 (DPI: ${dpi.mode})`);
+  console.log(`[desktop-hand] daemon v${config.version} (build: ${BUILD_ID}) 已启动 (DPI: ${dpi.mode})`);
   console.log(`[desktop-hand] 监听地址: http://${addr.address}:${addr.port}`);
   console.log(`[desktop-hand] Token 文件: ${tokenFile} (${created ? '首次生成' : '已加载'})`);
   console.log(`[desktop-hand] 配对 Token: ${token}`);
@@ -172,7 +234,29 @@ async function main() {
   });
 }
 
-main().catch((err) => {
-  console.error(`[desktop-hand] 启动失败: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+function isMainEntrypoint() {
+  if (typeof process.argv[1] !== 'string' || !process.argv[1]) return false;
+  let entryPath;
+  let selfPath;
+  try {
+    entryPath = fs.realpathSync(process.argv[1]);
+  } catch {
+    entryPath = path.resolve(process.argv[1]);
+  }
+  try {
+    selfPath = fs.realpathSync(__filename);
+  } catch {
+    selfPath = path.resolve(__filename);
+  }
+  if (process.platform === 'win32') {
+    return entryPath.toLowerCase() === selfPath.toLowerCase();
+  }
+  return entryPath === selfPath;
+}
+
+if (isMainEntrypoint()) {
+  main().catch((err) => {
+    console.error(`[desktop-hand] 启动失败: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

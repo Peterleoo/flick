@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { BUILD_ID } from '../src/build.mjs';
+import { createDrawManager } from '../src/draw.mjs';
+import { listenWithSingleInstanceGuard } from '../src/main.mjs';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
 import { SafetyManager, STOP_REASONS, verifyLogFile } from '../src/safety.mjs';
 import { createObserver } from '../src/observe.mjs';
@@ -1260,5 +1263,106 @@ test('GET /v1/log/verify：鉴权、哈希链通过、旧日志 legacy 段与篡
   } finally {
     await ctx.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /v1/status 与 POST /v1/draw 均返回 build 构建标识（BUILD_ID）', async () => {
+  assert.equal(BUILD_ID, '2026-12-30-fontfix2');
+  const token = 'test-build-id-token-0123456789abcdef';
+  const drawManager = createDrawManager({ native: null });
+  const server = createDaemonServer({
+    token,
+    drawManager,
+  });
+  const addr = await listenDaemonServer(server, { bind: '127.0.0.1', port: 0 });
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const statusRes = await fetch(`${baseUrl}/v1/status`, { headers });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.build, BUILD_ID);
+
+    const drawRes = await fetch(`${baseUrl}/v1/draw`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'build_check',
+        shapes: [{ type: 'text', x: 50, y: 50, text: 'hello', fontSize: 40 }],
+      }),
+    });
+    assert.equal(drawRes.status, 200);
+    const drawBody = await drawRes.json();
+    assert.equal(drawBody.ok, true);
+    assert.equal(drawBody.build, BUILD_ID);
+  } finally {
+    drawManager.dispose();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('单实例守卫：同端口 EADDRINUSE 明确报错、清理资源并以非零码退出，不与旧进程共存应答', async () => {
+  const token = 'test-single-instance-token-0123456789';
+  const firstServer = createDaemonServer({ token });
+  const addr = await listenDaemonServer(firstServer, { bind: '127.0.0.1', port: 0 });
+
+  const secondServerA = createDaemonServer({ token });
+  const secondServerB = createDaemonServer({ token });
+  try {
+    // 1. listenDaemonServer 必须拒绝复用已占用端口并抛出 EADDRINUSE
+    await assert.rejects(
+      () => listenDaemonServer(secondServerA, { bind: '127.0.0.1', port: addr.port }),
+      (err) => err && err.code === 'EADDRINUSE'
+    );
+
+    // 2. main.mjs 单实例守卫捕获 EADDRINUSE：打印明确日志、执行资源清理、以非零码退出
+    const errorLogs = [];
+    let cleanedUp = false;
+    const exitCodes = [];
+    const res = await listenWithSingleInstanceGuard(secondServerB, {
+      bind: '127.0.0.1',
+      port: addr.port,
+      logger: { error: (msg) => errorLogs.push(String(msg)) },
+      cleanup: () => {
+        cleanedUp = true;
+      },
+      exit: (code) => {
+        exitCodes.push(code);
+      },
+    });
+    assert.equal(res, null);
+    assert.equal(cleanedUp, true, 'EADDRINUSE 退出前必须释放已初始化资源');
+    assert.equal(exitCodes.length, 1);
+    assert.notEqual(exitCodes[0], 0, 'EADDRINUSE 必须以非零码退出');
+    assert.ok(
+      errorLogs.some((line) => line.includes('EADDRINUSE') && line.includes(String(addr.port))),
+      `日志应明确包含 EADDRINUSE 与端口号，实际: ${errorLogs.join(' | ')}`
+    );
+
+    // 3. 原有进程继续正常应答
+    const statusRes = await fetch(`http://127.0.0.1:${addr.port}/v1/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusBody = await statusRes.json();
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.build, BUILD_ID);
+  } finally {
+    await new Promise((r) => firstServer.close(r));
+    try {
+      secondServerA.close();
+    } catch {
+      // ignore
+    }
+    try {
+      secondServerB.close();
+    } catch {
+      // ignore
+    }
   }
 });
