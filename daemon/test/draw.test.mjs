@@ -11,6 +11,7 @@ import {
   computeDrawTextLineHeight,
   computePersistPromptLayout,
   computeSaveCropBounds,
+  computeShapeBounds,
   createDrawManager,
   DEFAULT_DRAW_ALPHA,
   DEFAULT_DRAW_COLOR_RGB,
@@ -20,6 +21,7 @@ import {
   DEFAULT_RECT_LABEL_PADDING,
   DRAW_ANIMATE_FRAME_MS,
   DrawValidationError,
+  estimateTextBox,
   fitCatmullRomPath,
   formatSaveTimestamp,
   hitTestPersistPromptButton,
@@ -47,8 +49,13 @@ import {
   WS_EX,
 } from '../src/indicator.mjs';
 import {
+  computeMaskInkRatio,
+  createDrawTextFontGDI,
   DRAW_TEXT_DT,
+  DRAW_TEXT_FONT_FAMILIES,
+  DRAW_TEXT_MIN_INK_RATIO,
   getDrawTextLineHeightGDI,
+  hasNonAsciiText,
   measureDrawTextGDI,
   measureDrawTextWithDCGDI,
   rasterizeDrawTextMaskGDI,
@@ -3226,7 +3233,7 @@ test('draw 增量逐字递增回归：逐字增加中英文与 π√ 时 measure
     drawManager.clear({});
     const labelPadding = 8;
     const expectedRectH = expectedLineH + labelPadding * 2;
-    let prevRectWidth = 0;
+    let prevLabelTextWidth = 0;
     for (const prefix of prefixes) {
       const lRes = drawManager.draw({
         id: 'typing_label',
@@ -3246,8 +3253,12 @@ test('draw 增量逐字递增回归：逐字增加中英文与 π√ 时 measure
       const lt = lRes.body.texts[0];
       assert.equal(lt.height, expectedLineH, `label text("${prefix}") 高度必须恒定`);
       assert.equal(lt.rect.height, expectedRectH, `label rect("${prefix}") 自适应框高必须恒定`);
-      assert.ok(lt.rect.width >= prevRectWidth, `label rect 宽度应随逐字增量单调不减`);
-      prevRectWidth = lt.rect.width;
+      assert.ok(lt.width >= prevLabelTextWidth, `label 实绘文字宽度应随逐字增量单调不减`);
+      assert.ok(
+        lt.rect.width >= lt.width + labelPadding * 2,
+        `label rect 宽度(${lt.rect.width})应始终完整包住文字(${lt.width})与 padding`
+      );
+      prevLabelTextWidth = lt.width;
     }
 
     // 3. 回退 5x7 路径同样满足同 fontSize 与逐字增量高度恒定
@@ -3372,7 +3383,7 @@ test('fallback 不降字号：native measure/rasterize 抛错或返回 null 时�
 });
 
 test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码不误走 5x7 fallback、height 不一致垂直居中 pad/crop 到公式值、逐字 height 恒定', () => {
-  assert.equal(BUILD_ID, '2026-12-30-fontfix4');
+  assert.equal(BUILD_ID, '2026-12-30-fontfix6');
 
   // 1. 纯公式与 fallback measure/rasterize 高度严格一致
   for (const fs of [12, 18, 20, 24, 32, 40, 64]) {
@@ -3408,7 +3419,9 @@ test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码�
     assert.equal(m.fontSize, reqFontSize);
   }
 
-  // 比例字体 / 窄字符导致 native width < fallback 60%（甚至 25%）时仍应保留 native 宽度
+  // native 测宽小于 estimateTextBox 70% 时，measureDrawText 放大到 estimate 宽度（bounds 防裁切），
+  // 大于等于 70% 时保留 native 宽度；两种情况均不回退到 5x7 fallback
+  const estProbe = estimateTextBox(probeText, reqFontSize);
   for (const ratio of [0.59, 0.45, 0.25]) {
     const narrowWidth = Math.max(1, Math.floor(fbProbe.width * ratio));
     const mNarrow = measureDrawText(probeText, reqFontSize, {
@@ -3417,10 +3430,16 @@ test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码�
     assert.equal(mNarrow.height, formulaH40);
     assert.equal(
       mNarrow.width,
-      narrowWidth,
-      `native 返回小 width(${narrowWidth}, ratio=${ratio}) 但 height 符合公式时应保留 native 宽度`
+      estProbe.width,
+      `native 返回异常窄 width(${narrowWidth} < 0.7*${estProbe.width}) 时应取 estimate 宽度 ${estProbe.width}`
     );
   }
+  const okNativeWidth = Math.ceil(estProbe.width * 0.75);
+  const mNormal = measureDrawText(probeText, reqFontSize, {
+    native: { measureDrawText: () => ({ width: okNativeWidth, height: formulaH40 }) },
+  });
+  assert.equal(mNormal.height, formulaH40);
+  assert.equal(mNormal.width, okNativeWidth, 'native width >= 70% estimate 时应保留 native 宽度');
 
   // 3. normalizeDrawTextMaskHeight 单元测试：pad（< 公式）与 crop（> 公式）均垂直居中且保留 native width
   {
@@ -3617,7 +3636,7 @@ test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码�
         shapes: [{ type: 'text', x: 80, y: 120, text: prefix, fontSize: reqFontSize }],
       });
       assert.equal(dRes.statusCode, 200);
-      assert.equal(dRes.body.build, '2026-12-30-fontfix4');
+      assert.equal(dRes.body.build, '2026-12-30-fontfix6');
       assert.equal(dRes.body.texts.length, 1);
       const t = dRes.body.texts[0];
       assert.equal(t.fontSize, reqFontSize);
@@ -3665,7 +3684,7 @@ test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码�
         ],
       });
       assert.equal(lRes.statusCode, 200);
-      assert.equal(lRes.body.build, '2026-12-30-fontfix4');
+      assert.equal(lRes.body.build, '2026-12-30-fontfix6');
       const lt = lRes.body.texts[0];
       const lastRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
       assert.equal(lt.height, formulaH40, `label draw("${prefix}") text height 必须恒等于 ${formulaH40}`);
@@ -3679,5 +3698,624 @@ test('fontfix4 回归：native 小 width(<60% fallback) 仍保留 native 掩码�
     assert.equal(rasterizedNativeCount, prefixes.length * 2, '每次渲染都应命中 native rasterizer');
   } finally {
     drawManager.dispose();
+  }
+});
+
+test('fontfix5：GDI 字体族顺序/charset/weight/outPrecision 参数与非 ASCII 掩码墨迹自检重试（含仍低不 fallback）', () => {
+  assert.equal(BUILD_ID, '2026-12-30-fontfix6');
+  assert.deepEqual(DRAW_TEXT_FONT_FAMILIES, [
+    'Microsoft YaHei',
+    'Microsoft YaHei UI',
+    'SimHei',
+    'SimSun',
+    'Segoe UI',
+  ]);
+  assert.equal(DRAW_TEXT_MIN_INK_RATIO, 0.005);
+  assert.equal(hasNonAsciiText('中文测试'), true);
+  assert.equal(hasNonAsciiText('π ≈ 3.14'), true);
+  assert.equal(hasNonAsciiText('ASCII 123 !@#'), false);
+  assert.equal(computeMaskInkRatio(new Uint8Array(0)), 0);
+  assert.equal(computeMaskInkRatio(new Uint8Array([0, 0, 255, 0])), 0.25);
+
+  /**
+   * 创建可精细控制每个字体族 CreateFontW 成败与 DrawTextW 墨迹像素占比的 mock Win32 API。
+   */
+  function createFontAndInkMock({
+    failFamilies = new Set(),
+    inkRatioByFamily = {},
+    defaultInkRatio = 0.2,
+  } = {}) {
+    let nextHandle = 500;
+    const createFontCalls = [];
+    const activeFonts = new Set();
+    const deletedObjects = [];
+    const fonts = new Map();
+    const bitmaps = new Map();
+    const dcs = new Map();
+
+    const api = {
+      koffi: { sizeof: () => 40 },
+      types: { BITMAPINFOHEADER: 'BITMAPINFOHEADER' },
+      gdi32: {
+        CreateCompatibleDC() {
+          const dc = ++nextHandle;
+          dcs.set(dc, { fontPx: 18, family: '', hFont: 0, hBmp: 0 });
+          return dc;
+        },
+        DeleteDC(dc) {
+          dcs.delete(dc);
+          return true;
+        },
+        CreateFontW(
+          cHeight,
+          cWidth,
+          cEscapement,
+          cOrientation,
+          cWeight,
+          bItalic,
+          bUnderline,
+          bStrikeOut,
+          iCharSet,
+          iOutPrecision,
+          iClipPrecision,
+          iQuality,
+          iPitchAndFamily,
+          pszFaceName
+        ) {
+          const call = {
+            cHeight,
+            cWidth,
+            cEscapement,
+            cOrientation,
+            cWeight,
+            bItalic,
+            bUnderline,
+            bStrikeOut,
+            iCharSet,
+            iOutPrecision,
+            iClipPrecision,
+            iQuality,
+            iPitchAndFamily,
+            pszFaceName,
+          };
+          createFontCalls.push(call);
+          if (failFamilies.has(pszFaceName)) return 0;
+          const hFont = ++nextHandle;
+          fonts.set(hFont, { fontPx: Math.max(1, Math.abs(cHeight)), family: pszFaceName });
+          activeFonts.add(hFont);
+          return hFont;
+        },
+        SelectObject(dc, hObj) {
+          const state = dcs.get(dc);
+          if (!state) return 0;
+          if (fonts.has(hObj)) {
+            const prev = state.hFont || 1;
+            state.hFont = hObj;
+            state.fontPx = fonts.get(hObj).fontPx;
+            state.family = fonts.get(hObj).family;
+            return prev;
+          }
+          if (bitmaps.has(hObj)) {
+            const prev = state.hBmp || 2;
+            state.hBmp = hObj;
+            return prev;
+          }
+          // 恢复 stock handle
+          if (hObj === 1) state.hFont = 0;
+          if (hObj === 2) state.hBmp = 0;
+          return 0;
+        },
+        DeleteObject(hObj) {
+          deletedObjects.push(hObj);
+          activeFonts.delete(hObj);
+          fonts.delete(hObj);
+          bitmaps.delete(hObj);
+          return true;
+        },
+        CreateCompatibleBitmap(_screenDC, w, h) {
+          const hBmp = ++nextHandle;
+          bitmaps.set(hBmp, { w, h, bgra: Buffer.alloc(w * h * 4) });
+          return hBmp;
+        },
+        CreateSolidBrush() {
+          return ++nextHandle;
+        },
+        SetBkMode() {
+          return 1;
+        },
+        SetTextColor() {
+          return 0;
+        },
+        GetDIBits(_dc, hBmp, _start, cLines, outBuf) {
+          const bmp = bitmaps.get(hBmp);
+          if (!bmp) return 0;
+          bmp.bgra.copy(outBuf, 0, 0, Math.min(outBuf.length, bmp.bgra.length));
+          return cLines;
+        },
+      },
+      user32: {
+        FillRect(dc) {
+          const state = dcs.get(dc);
+          const bmp = state ? bitmaps.get(state.hBmp) : null;
+          if (bmp) bmp.bgra.fill(0);
+          return 1;
+        },
+        DrawTextW(dc, text, _cch, rect, format) {
+          const state = dcs.get(dc);
+          const px = state?.fontPx ?? 18;
+          const isCalcRect = (format & DRAW_TEXT_DT.CALCRECT) !== 0;
+          const textW = Math.max(px, Array.from(String(text ?? '')).length * px);
+          if (isCalcRect) {
+            rect.right = rect.left + textW;
+            rect.bottom = rect.top + px;
+            return px;
+          }
+          const bmp = state ? bitmaps.get(state.hBmp) : null;
+          if (bmp) {
+            const ratio =
+              state.family in inkRatioByFamily ? inkRatioByFamily[state.family] : defaultInkRatio;
+            const totalPixels = bmp.w * bmp.h;
+            const targetInk = Math.floor(totalPixels * ratio);
+            for (let i = 0; i < targetInk && i < totalPixels; i++) {
+              const off = i * 4;
+              bmp.bgra[off] = 255;
+              bmp.bgra[off + 1] = 255;
+              bmp.bgra[off + 2] = 255;
+              bmp.bgra[off + 3] = 255;
+            }
+          }
+          return rect.bottom - rect.top;
+        },
+      },
+    };
+
+    return { api, createFontCalls, activeFonts, deletedObjects };
+  }
+
+  const screenDC = 1;
+
+  // 1. 校验字体族顺序与 CreateFontW 全部关键参数（GB2312_CHARSET=134, FW_BOLD=700, OUT_TT_ONLY_PRECIS=7）
+  {
+    const mock = createFontAndInkMock({
+      failFamilies: new Set(['Microsoft YaHei', 'Microsoft YaHei UI', 'SimHei', 'SimSun']),
+    });
+    const hFont = createDrawTextFontGDI(mock.api, 40);
+    assert.ok(hFont > 0, '前 4 字体族创建失败后应回落至第 5 个 Segoe UI');
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei', 'Microsoft YaHei UI', 'SimHei', 'SimSun', 'Segoe UI']
+    );
+    for (const c of mock.createFontCalls) {
+      assert.equal(c.cHeight, -40);
+      assert.equal(c.cWeight, 700, 'weight 必须为 FW_BOLD(700)');
+      assert.equal(c.iCharSet, 134, 'lfCharSet 必须为 GB2312_CHARSET(134)');
+      assert.equal(c.iOutPrecision, 7, 'outPrecision 必须为 OUT_TT_ONLY_PRECIS(7)');
+      assert.equal(c.iClipPrecision, 0);
+      assert.equal(c.iQuality, 4, 'quality 应保持 ANTIALIASED_QUALITY(4)');
+      assert.equal(c.iPitchAndFamily, 0x20, 'pitchAndFamily 应保持 DEFAULT_PITCH | FF_SWISS');
+    }
+    mock.api.gdi32.DeleteObject(hFont);
+  }
+
+  // 2. measureDrawTextGDI 使用相同字体参数且命中首选 Microsoft YaHei
+  {
+    const mock = createFontAndInkMock();
+    const m = measureDrawTextGDI(mock.api, screenDC, { text: '中文标题', fontSize: 40 });
+    assert.equal(m.height, 60);
+    assert.equal(mock.createFontCalls.length, 1);
+    assert.equal(mock.createFontCalls[0].pszFaceName, 'Microsoft YaHei');
+    assert.equal(mock.createFontCalls[0].iCharSet, 134);
+    assert.equal(mock.createFontCalls[0].cWeight, 700);
+    assert.equal(mock.createFontCalls[0].iOutPrecision, 7);
+    assert.equal(mock.activeFonts.size, 0, 'measureDrawTextGDI 必须释放 HFONT');
+  }
+
+  // 3. 含非 ASCII 文本且首字体墨迹占比 <0.5%（空白）时，自动换下一字体族重试一次并采用有墨迹的掩码
+  {
+    const mock = createFontAndInkMock({
+      inkRatioByFamily: {
+        'Microsoft YaHei': 0,
+        'Microsoft YaHei UI': 0.18,
+      },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: '中文渲染测试', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array);
+    assert.equal(res.height, 60);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei', 'Microsoft YaHei UI'],
+      '墨迹过低时应按顺序换下一字体族重试一次'
+    );
+    assert.ok(
+      computeMaskInkRatio(res.mask) >= 0.15,
+      `重试成功应返回第二字体族的有墨迹掩码，实际占比=${computeMaskInkRatio(res.mask)}`
+    );
+    assert.equal(mock.activeFonts.size, 0, '重试后所有 HFONT 必须全部释放无泄漏');
+  }
+
+  // 4. 若首位字体族 CreateFontW 失败、次位 Microsoft YaHei UI 墨迹 <0.5%，应从下一位 SimHei 重试
+  {
+    const mock = createFontAndInkMock({
+      failFamilies: new Set(['Microsoft YaHei']),
+      inkRatioByFamily: {
+        'Microsoft YaHei UI': 0.001,
+        SimHei: 0.22,
+      },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: '中文回退链', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei', 'Microsoft YaHei UI', 'SimHei']
+    );
+    assert.ok(computeMaskInkRatio(res.mask) >= 0.2);
+    assert.equal(mock.activeFonts.size, 0);
+  }
+
+  // 5. 换下一字体族重试一次后仍低于 0.5%：只重试一次（不再继续试第 3 字体族），保留掩码且绝不 return null 触发 5x7 fallback
+  {
+    const mock = createFontAndInkMock({
+      inkRatioByFamily: {
+        'Microsoft YaHei': 0,
+        'Microsoft YaHei UI': 0,
+        SimHei: 0.3,
+      },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: '全空白中文', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array, '重试后仍低必须保留掩码对象而非 null');
+    assert.equal(res.height, 60);
+    assert.equal(computeMaskInkRatio(res.mask), 0);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei', 'Microsoft YaHei UI'],
+      '仅重试一次，不得继续尝试第 3 字体族 SimHei'
+    );
+    assert.equal(mock.activeFonts.size, 0);
+
+    // 端到端验证 buildDrawPixelsBGRA 保留该掩码而不回退到 5x7 fallback
+    const shape = {
+      type: 'text',
+      x: 10,
+      y: 10,
+      text: '全空白中文',
+      fontSize: 40,
+      measuredWidth: res.width,
+      measuredHeight: 60,
+      colorRgb: [255, 255, 255],
+      alpha: 255,
+    };
+    const bounds = { x: 0, y: 0, width: res.width + 40, height: 100 };
+    const pixels = buildDrawPixelsBGRA({
+      bounds,
+      shapes: [shape],
+      textRasterizer: () => res,
+    });
+    assert.equal(
+      measureRenderedInkBounds(pixels, bounds.width, bounds.height),
+      null,
+      '保留空掩码不应触发 5x7 fallback 画出方块字'
+    );
+  }
+
+  // 6. 首字体墨迹为 0.2%（<0.5%）而重试字体为 0% 时，保留墨迹更高的首掩码
+  {
+    const mock = createFontAndInkMock({
+      inkRatioByFamily: {
+        'Microsoft YaHei': 0.002,
+        'Microsoft YaHei UI': 0,
+      },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: '微弱墨迹', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei', 'Microsoft YaHei UI']
+    );
+    assert.ok(computeMaskInkRatio(res.mask) > 0, '重试结果更差时应保留首次更高墨迹掩码');
+    assert.equal(mock.activeFonts.size, 0);
+  }
+
+  // 7. 含非 ASCII 文本但首字体墨迹占比正常（>=0.5%）时，不触发重试
+  {
+    const mock = createFontAndInkMock({
+      inkRatioByFamily: { 'Microsoft YaHei': 0.12 },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: '正常中文', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei'],
+      '墨迹占比达标时不应重试'
+    );
+    assert.equal(mock.activeFonts.size, 0);
+  }
+
+  // 8. 纯 ASCII 文本即使墨迹占比 <0.5% 也不触发字体族重试
+  {
+    const mock = createFontAndInkMock({
+      inkRatioByFamily: { 'Microsoft YaHei': 0 },
+    });
+    const res = rasterizeDrawTextMaskGDI(mock.api, screenDC, { text: 'ASCII . -', fontSize: 40 });
+    assert.ok(res && res.mask instanceof Uint8Array);
+    assert.deepEqual(
+      mock.createFontCalls.map((c) => c.pszFaceName),
+      ['Microsoft YaHei'],
+      '纯 ASCII 文本不应触发非 ASCII 墨迹自检重试'
+    );
+    assert.equal(mock.activeFonts.size, 0);
+  }
+});
+
+test('fontfix6：native measure width=217（fontSize=40 全文）走 estimate 下限放大 bounds、rasterize maxWidth>=estimate、多组 bounds 与 x=600 位置精确（lx≈598）', () => {
+  assert.equal(BUILD_ID, '2026-12-30-fontfix6');
+
+  const fullText = '圆面积 S=πr², r=√2';
+  const fontSize = 40;
+  const formulaH40 = Math.ceil(fontSize * 1.4) + 4; // 60
+  const est = estimateTextBox(fullText, fontSize);
+  assert.ok(est.width >= 500, `前提：fontSize=40 全文 estimate 宽度应约 550（实际 ${est.width}）`);
+  assert.ok(217 < est.width * 0.7, `前提：217 必须小于 estimate*0.7 (${est.width * 0.7})`);
+
+  // 1. measureDrawText：native 返回 width=217, height=60 时，width 取 estimate 宽度（>= estimate*0.7），height 恒 60
+  {
+    const measured = measureDrawText(fullText, fontSize, {
+      native: {
+        measureDrawText: () => ({ width: 217, height: formulaH40 }),
+      },
+    });
+    assert.equal(measured.width, est.width, 'native width=217 (< 70% estimate) 应放大为 estimate 宽度');
+    assert.ok(measured.width >= est.width * 0.7);
+    assert.equal(measured.height, formulaH40);
+    assert.equal(measured.fontSize, fontSize);
+
+    // 正常宽度（>= 70% estimate）保持 native 原值
+    const normalW = Math.ceil(est.width * 0.8);
+    const measuredNormal = measureDrawText(fullText, fontSize, {
+      native: {
+        measureDrawText: () => ({ width: normalW, height: formulaH40 }),
+      },
+    });
+    assert.equal(measuredNormal.width, normalW);
+    assert.equal(measuredNormal.height, formulaH40);
+  }
+
+  // 2. computeShapeBounds：即使 shape 携带小 measuredWidth=217，text bounds left 仍为 x-2 且 right 按 estimate 放大
+  {
+    const b = computeShapeBounds({
+      type: 'text',
+      x: 600,
+      y: 200,
+      text: fullText,
+      fontSize,
+      measuredWidth: 217,
+      measuredHeight: formulaH40,
+    });
+    assert.equal(b.left, 598, 'text bounds left 必须严格为 x-2');
+    assert.equal(b.top, 198, 'text bounds top 必须严格为 y-2');
+    assert.equal(b.right, 600 + est.width + 4, 'text bounds right 必须按 estimate 宽度放大');
+    assert.equal(b.bottom, 200 + formulaH40 + 4);
+  }
+
+  // 3. drawTextOnBuffer / buildDrawPixelsBGRA：即便显式传入窄 bounds，rasterize maxWidth 也不得小于 estimate 宽度，
+  //    且保留 native 掩码（高度压扁如 15px 时 pad 到公式高度 60，绝不走 5x7 fallback）
+  {
+    const receivedOpts = [];
+    const shape = {
+      type: 'text',
+      x: 600,
+      y: 200,
+      text: fullText,
+      fontSize,
+      measuredWidth: 217,
+      measuredHeight: formulaH40,
+      colorRgb: [255, 0, 0],
+      alpha: 255,
+    };
+    const tightBounds = { x: 598, y: 198, width: 223, height: 66 };
+    const sentinelMask = new Uint8Array(217 * 15);
+    sentinelMask.fill(255);
+    let reportedDims = null;
+    const pixels = buildDrawPixelsBGRA({
+      bounds: tightBounds,
+      shapes: [shape],
+      textRasterizer: (_text, opts) => {
+        receivedOpts.push(opts);
+        return { width: 217, height: 15, mask: sentinelMask };
+      },
+      onTextRasterized: (_ref, dims) => {
+        reportedDims = dims;
+      },
+    });
+    assert.equal(receivedOpts.length, 1);
+    assert.ok(
+      receivedOpts[0].maxWidth >= est.width,
+      `rasterize maxWidth(${receivedOpts[0].maxWidth}) 不得小于 estimate 宽度(${est.width})`
+    );
+    assert.deepEqual(
+      reportedDims,
+      { width: 217, height: formulaH40 },
+      '保留 native 掩码宽度并将压扁高度 15 pad 到公式高度 60'
+    );
+    const ink = measureRenderedInkBounds(pixels, tightBounds.width, tightBounds.height);
+    assert.ok(ink && ink.minX === 2, `单组 text 在紧致 bounds 中应从 lx=2 起绘，实际 minX=${ink?.minX}`);
+  }
+
+  // 4. 端到端 drawManager（单组 + 多组 collectAllShapes）：
+  //    模拟 native measure 返回 width=217, height=60，rasterizer 按 maxWidth 正常绘制 520x60 native 掩码（不被 217 裁小）；
+  //    验证：
+  //    a) measuredWidth >= estimate * 0.7、height 恒 60、rasterize maxWidth >= estimate；
+  //    b) 多组场景（组 1 形状把合并 bounds.x 拉到 2）下，x=600 的文字像素精确落在 buffer 内 lx=598（屏幕 x=600），绝不偏移到 x≈60；
+  //    c) 再加更左组（bounds.x=0）及清除其他组后，文字屏幕位置始终稳落在 x=600。
+  {
+    const { native: baseNative, calls } = createDrawNativeStub();
+    const rasterizerMaxWidths = [];
+    const nativeFullMaskW = 520;
+    const nativeStub = {
+      ...baseNative,
+      getVirtualScreenRect: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+      measureDrawText({ text, fontSize: fs }) {
+        if (text === fullText && fs === fontSize) {
+          return { width: 217, height: formulaH40 };
+        }
+        return { width: estimateTextBox(text, fs).width, height: computeDrawTextLineHeight(fs) };
+      },
+      renderDrawOverlay(hwnd, opts) {
+        const textRasterizer = (text, rasterOpts = {}) => {
+          rasterizerMaxWidths.push({ text, maxWidth: rasterOpts.maxWidth, maxHeight: rasterOpts.maxHeight });
+          const w = Math.min(rasterOpts.maxWidth, nativeFullMaskW);
+          const h = formulaH40;
+          const mask = new Uint8Array(w * h);
+          // 顶部行留白、主体从 tx=0..w-1 全部点亮，便于精确检测像素水平起止与宽度
+          for (let y = 10; y < h - 10; y++) {
+            mask.fill(255, y * w, (y + 1) * w);
+          }
+          return { width: w, height: h, mask };
+        };
+        const pixels =
+          typeof opts.renderPixels === 'function' ? opts.renderPixels(textRasterizer) : opts.pixels;
+        calls.push({
+          op: 'renderDrawOverlay',
+          hwnd,
+          x: opts.x,
+          y: opts.y,
+          width: opts.width,
+          height: opts.height,
+          shapes: opts.shapes,
+          pixels,
+        });
+        return true;
+      },
+    };
+
+    const drawManager = createDrawManager({ native: nativeStub });
+    try {
+      // 4a. 单组绘制 x=600, y=200
+      const rSingle = drawManager.draw({
+        id: 'text_x600',
+        shapes: [{ type: 'text', x: 600, y: 200, text: fullText, fontSize, color: '#ef4444' }],
+      });
+      assert.equal(rSingle.statusCode, 200);
+      assert.equal(rSingle.body.build, '2026-12-30-fontfix6');
+      assert.equal(rSingle.body.texts.length, 1);
+      assert.equal(rSingle.body.texts[0].height, formulaH40, 'height 必须恒为 60');
+      assert.equal(rSingle.body.texts[0].width, nativeFullMaskW, '未受 217 裁切，保留完整 520px native 掩码');
+
+      const storedSingle = drawManager.getActiveGroups().find((g) => g.id === 'text_x600').shapes[0];
+      assert.equal(storedSingle.measuredWidth, est.width);
+      assert.ok(storedSingle.measuredWidth >= est.width * 0.7, 'measuredWidth 必须 >= estimate*0.7');
+      assert.equal(storedSingle.measuredHeight, formulaH40);
+
+      const singleRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.equal(singleRender.x, 598, '单组 text bounds.x 必须为 x-2=598');
+      assert.equal(singleRender.y, 198, '单组 text bounds.y 必须为 y-2=198');
+      assert.ok(
+        singleRender.width >= est.width + 6,
+        `bounds.width(${singleRender.width}) 必须按 estimate(${est.width}) 放大`
+      );
+      assert.ok(
+        rasterizerMaxWidths.slice(-1)[0].maxWidth >= est.width,
+        '单组 rasterize maxWidth 不得小于 estimate 宽度'
+      );
+
+      // 校验单组文字像素在屏幕坐标系落在 x=600（buffer 内 lx=2）
+      const singleInk = measureRenderedInkBounds(singleRender.pixels, singleRender.width, singleRender.height);
+      assert.ok(singleInk);
+      assert.equal(singleInk.minX, 2, '单组 buffer 内文字左缘 lx 应为 2');
+      assert.equal(singleRender.x + singleInk.minX, 600, '单组文字屏幕左缘应精确落在 x=600');
+
+      // 4b. 加入另一组位于左侧的图形（rect x=6, y=100, strokeWidth=3 -> pad=4 -> left=2），
+      //     合并 bounds.x=2，核 collectAllShapes 多组 bounds 与 lx 计算：x=600 文字在 buffer 内应落在 lx=598！
+      const rOther = drawManager.draw({
+        id: 'left_anchor_group',
+        shapes: [
+          {
+            type: 'rect',
+            x: 6,
+            y: 100,
+            width: 30,
+            height: 30,
+            strokeWidth: 3,
+            color: '#2563eb',
+          },
+        ],
+      });
+      assert.equal(rOther.statusCode, 200);
+
+      const multiRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.equal(multiRender.x, 2, '多组合并 bounds.x 应由左侧组拉至 2');
+      assert.ok(
+        multiRender.x + multiRender.width >= 600 + est.width + 4,
+        '多组合并 bounds 右缘必须完整包住 x=600 的放大后 text bounds'
+      );
+      assert.ok(
+        rasterizerMaxWidths.slice(-1)[0].maxWidth >= est.width,
+        '多组 rasterize maxWidth 不得小于 estimate 宽度'
+      );
+
+      // 在 y=200 + 25（纯文字主行，避开 y=100..130 的左侧 rect）扫描红色文字像素
+      const textRowY = 200 + 25 - multiRender.y;
+      let textMinLx = Infinity;
+      let textMaxLx = -1;
+      for (let x = 0; x < multiRender.width; x++) {
+        const px = readPixelBGRA(multiRender.pixels, multiRender.width, x, textRowY);
+        if (px.a > 200 && px.r > 200 && px.b < 100) {
+          if (x < textMinLx) textMinLx = x;
+          if (x > textMaxLx) textMaxLx = x;
+        }
+      }
+      assert.equal(
+        textMinLx,
+        598,
+        `多组 bounds.x=2 时，x=600 文字像素在 buffer 内必须从 lx=598 开始（实际 ${textMinLx}）`
+      );
+      assert.equal(
+        multiRender.x + textMinLx,
+        600,
+        '多组下文字屏幕 X 坐标必须精确落在 x=600，不受其他组形状偏移影响'
+      );
+      assert.equal(
+        textMaxLx - textMinLx + 1,
+        nativeFullMaskW,
+        `多组下文字渲染像素宽度必须为完整 ${nativeFullMaskW}px，不被 bounds 裁小`
+      );
+      // 确认 x≈60 处（buffer 内 lx=58）绝无误偏移文字像素
+      const wrongPosPx = readPixelBGRA(multiRender.pixels, multiRender.width, 58, textRowY);
+      assert.equal(wrongPosPx.a, 0, 'x≈60 处不得出现被错位的文字像素');
+
+      // 4c. 再加入更左侧组（x=0 裁剪到 bounds.x=0），验证屏幕 X 仍精确为 600（buffer lx=600）
+      drawManager.draw({
+        id: 'origin_group',
+        shapes: [{ type: 'rect', x: 0, y: 10, width: 20, height: 20, color: '#22c55e' }],
+      });
+      const originRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.equal(originRender.x, 0);
+      const originRowY = 200 + 25 - originRender.y;
+      let originMinLx = Infinity;
+      for (let x = 0; x < originRender.width; x++) {
+        const px = readPixelBGRA(originRender.pixels, originRender.width, x, originRowY);
+        if (px.a > 200 && px.r > 200 && px.b < 100) {
+          originMinLx = x;
+          break;
+        }
+      }
+      assert.equal(originMinLx, 600, 'bounds.x=0 时 buffer lx 应为 600');
+      assert.equal(originRender.x + originMinLx, 600, 'bounds.x=0 时屏幕 X 仍精确为 600');
+
+      // 4d. 清除其他两组后，恢复单组 bounds.x=598、lx=2，屏幕 X 仍精确为 600
+      drawManager.clear({ id: 'left_anchor_group' });
+      drawManager.clear({ id: 'origin_group' });
+      const restoredRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.equal(restoredRender.x, 598);
+      const restoredInk = measureRenderedInkBounds(
+        restoredRender.pixels,
+        restoredRender.width,
+        restoredRender.height
+      );
+      assert.ok(restoredInk);
+      assert.equal(restoredInk.minX, 2);
+      assert.equal(restoredRender.x + restoredInk.minX, 600);
+    } finally {
+      drawManager.dispose();
+    }
   }
 });

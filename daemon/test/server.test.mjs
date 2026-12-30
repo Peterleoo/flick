@@ -1267,7 +1267,7 @@ test('GET /v1/log/verify：鉴权、哈希链通过、旧日志 legacy 段与篡
 });
 
 test('GET /v1/status 与 POST /v1/draw 均返回 build 构建标识（BUILD_ID）', async () => {
-  assert.equal(BUILD_ID, '2026-12-30-fontfix4');
+  assert.equal(BUILD_ID, '2026-12-30-fontfix6');
   const token = 'test-build-id-token-0123456789abcdef';
   const drawManager = createDrawManager({ native: null });
   const server = createDaemonServer({

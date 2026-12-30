@@ -162,7 +162,9 @@ export const DRAW_TEXT_DT = Object.freeze({
 const FW_SEMIBOLD = 600;
 const FW_BOLD = 700;
 const DEFAULT_CHARSET = 1;
+const GB2312_CHARSET = 134;
 const OUT_DEFAULT_PRECIS = 0;
+const OUT_TT_ONLY_PRECIS = 7;
 const CLIP_DEFAULT_PRECIS = 0;
 const ANTIALIASED_QUALITY = 4;
 const CLEARTYPE_QUALITY = 5;
@@ -988,10 +990,36 @@ function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, padding
   }
 }
 
-const DRAW_TEXT_FONT_FAMILIES = Object.freeze(['Microsoft YaHei UI', 'Segoe UI']);
+export const DRAW_TEXT_FONT_FAMILIES = Object.freeze([
+  'Microsoft YaHei',
+  'Microsoft YaHei UI',
+  'SimHei',
+  'SimSun',
+  'Segoe UI',
+]);
+export const DRAW_TEXT_MIN_INK_RATIO = 0.005;
 const DRAW_TEXT_LINE_HEIGHT_RATIO = 1.4;
 const DRAW_TEXT_PAD_X = 4;
 const DRAW_TEXT_PAD_Y = 4;
+
+/**
+ * 判断文本是否包含非 ASCII 字符（如中文、数学符号等）。
+ */
+export function hasNonAsciiText(text) {
+  return typeof text === 'string' && /[^\x00-\x7f]/.test(text);
+}
+
+/**
+ * 计算灰度掩码中非零墨迹像素的占比（0..1）。
+ */
+export function computeMaskInkRatio(mask) {
+  if (!mask || mask.length === 0) return 0;
+  let inkPixels = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] > 0) inkPixels += 1;
+  }
+  return inkPixels / mask.length;
+}
 
 /**
  * 纯公式计算单行标注文字固定像素行高：ceil(fontPx * 1.4) + 4。
@@ -1003,31 +1031,41 @@ export function computeDrawTextLineHeight(fontPx = 18) {
 }
 
 /**
- * 创建标注文字统一使用的 Windows GDI 字体（测宽与渲染共用同一字体参数）。
+ * 按候选字体族顺序从 startIndex 起创建 Windows GDI 标注字体，返回句柄与命中的字体族索引。
+ * 使用 GB2312_CHARSET(134)、FW_BOLD(700) 与 OUT_TT_ONLY_PRECIS(7) 确保中文 TrueType 字体正确匹配与平滑缩放。
  */
-function createDrawTextFontGDI(api, fontPx) {
-  for (const family of DRAW_TEXT_FONT_FAMILIES) {
+function createDrawTextFontWithIndexGDI(api, fontPx, startIndex = 0) {
+  const start = Math.max(0, Math.floor(startIndex));
+  for (let i = start; i < DRAW_TEXT_FONT_FAMILIES.length; i++) {
+    const family = DRAW_TEXT_FONT_FAMILIES[i];
     const f = Number(
       api.gdi32.CreateFontW(
         -fontPx,
         0,
         0,
         0,
-        FW_SEMIBOLD,
+        FW_BOLD,
         0,
         0,
         0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
+        GB2312_CHARSET,
+        OUT_TT_ONLY_PRECIS,
         CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY,
         DEFAULT_PITCH | FF_SWISS,
         family
       )
     );
-    if (f) return f;
+    if (f) return { hFont: f, familyIndex: i, family };
   }
-  return 0;
+  return { hFont: 0, familyIndex: -1, family: null };
+}
+
+/**
+ * 创建标注文字统一使用的 Windows GDI 字体（测宽与渲染共用同一字体参数）。
+ */
+export function createDrawTextFontGDI(api, fontPx, startIndex = 0) {
+  return createDrawTextFontWithIndexGDI(api, fontPx, startIndex).hFont;
 }
 
 /**
@@ -1116,6 +1154,7 @@ export function measureDrawTextGDI(
 
 /**
  * Windows GDI 标注文字掩码栅格化（支持中英文与任意字号，固定行高 + DT_SINGLELINE | DT_VCENTER 绘制不拉伸，供 renderDrawOverlay 使用）。
+ * 含非 ASCII 文本但墨迹像素占比低于阈值（< 0.5%）时，换下一候选字体族重试一次；仍低则保留掩码不 fallback。
  */
 export function rasterizeDrawTextMaskGDI(
   api,
@@ -1127,89 +1166,124 @@ export function rasterizeDrawTextMaskGDI(
 
   const fontPx = Math.max(8, Math.min(128, Math.round(Number(fontSize) || 18)));
   let textDC = 0;
-  let hBitmap = 0;
-  let oldBmp = 0;
-  let hFont = 0;
-  let oldFont = 0;
-  let blackBrush = 0;
+
+  const rasterizeWithFont = (hFont) => {
+    let hBitmap = 0;
+    let oldBmp = 0;
+    let oldFont = 0;
+    let blackBrush = 0;
+    try {
+      oldFont = api.gdi32.SelectObject(textDC, hFont);
+
+      const { width: w, height: h, lineHeight } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
+        fontPx,
+        maxWidth,
+        maxHeight,
+      });
+
+      hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
+      if (!hBitmap) return null;
+      oldBmp = api.gdi32.SelectObject(textDC, hBitmap);
+
+      blackBrush = api.gdi32.CreateSolidBrush(0x00000000);
+      if (!blackBrush) return null;
+      api.user32.FillRect(textDC, { left: 0, top: 0, right: w, bottom: h }, blackBrush);
+
+      api.gdi32.SetBkMode(textDC, TRANSPARENT);
+      api.gdi32.SetTextColor(textDC, rgbToColorRef([255, 255, 255]));
+
+      const textLines = cleanText.split(/\r?\n/);
+      for (let i = 0; i < textLines.length; i++) {
+        const line = textLines[i];
+        if (!line) continue;
+        const top = i * lineHeight;
+        if (top >= h) break;
+        api.user32.DrawTextW(
+          textDC,
+          line,
+          -1,
+          { left: 0, top, right: w, bottom: top + lineHeight },
+          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+        );
+      }
+
+      if (oldFont) {
+        api.gdi32.SelectObject(textDC, oldFont);
+        oldFont = 0;
+      }
+      if (oldBmp) {
+        api.gdi32.SelectObject(textDC, oldBmp);
+        oldBmp = 0;
+      }
+
+      const bmiHeader = {
+        biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: w * h * 4,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+      };
+      const rawBgra = Buffer.alloc(w * h * 4);
+      const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, h, rawBgra, bmiHeader, DIB_RGB_COLORS);
+      if (lines === 0) return null;
+
+      return {
+        width: w,
+        height: h,
+        mask: extractTextMaskFromBGRA(rawBgra, w, h),
+      };
+    } finally {
+      if (blackBrush) api.gdi32.DeleteObject(blackBrush);
+      if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
+      if (oldBmp && textDC) api.gdi32.SelectObject(textDC, oldBmp);
+      if (hBitmap) api.gdi32.DeleteObject(hBitmap);
+    }
+  };
 
   try {
     textDC = api.gdi32.CreateCompatibleDC(screenDC);
     if (!textDC) return null;
 
-    hFont = createDrawTextFontGDI(api, fontPx);
-    if (!hFont) return null;
-    oldFont = api.gdi32.SelectObject(textDC, hFont);
+    const firstFont = createDrawTextFontWithIndexGDI(api, fontPx, 0);
+    if (!firstFont.hFont) return null;
+    let firstResult = null;
+    try {
+      firstResult = rasterizeWithFont(firstFont.hFont);
+    } finally {
+      api.gdi32.DeleteObject(firstFont.hFont);
+    }
+    if (!firstResult) return null;
 
-    const { width: w, height: h, lineHeight } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
-      fontPx,
-      maxWidth,
-      maxHeight,
-    });
-
-    hBitmap = api.gdi32.CreateCompatibleBitmap(screenDC, w, h);
-    if (!hBitmap) return null;
-    oldBmp = api.gdi32.SelectObject(textDC, hBitmap);
-
-    blackBrush = api.gdi32.CreateSolidBrush(0x00000000);
-    if (!blackBrush) return null;
-    api.user32.FillRect(textDC, { left: 0, top: 0, right: w, bottom: h }, blackBrush);
-
-    api.gdi32.SetBkMode(textDC, TRANSPARENT);
-    api.gdi32.SetTextColor(textDC, rgbToColorRef([255, 255, 255]));
-
-    const textLines = cleanText.split(/\r?\n/);
-    for (let i = 0; i < textLines.length; i++) {
-      const line = textLines[i];
-      if (!line) continue;
-      const top = i * lineHeight;
-      if (top >= h) break;
-      api.user32.DrawTextW(
-        textDC,
-        line,
-        -1,
-        { left: 0, top, right: w, bottom: top + lineHeight },
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
-      );
+    if (hasNonAsciiText(cleanText)) {
+      const firstInkRatio = computeMaskInkRatio(firstResult.mask);
+      if (firstInkRatio < DRAW_TEXT_MIN_INK_RATIO) {
+        const nextStart = firstFont.familyIndex + 1;
+        if (nextStart < DRAW_TEXT_FONT_FAMILIES.length) {
+          const retryFont = createDrawTextFontWithIndexGDI(api, fontPx, nextStart);
+          if (retryFont.hFont) {
+            let retryResult = null;
+            try {
+              retryResult = rasterizeWithFont(retryFont.hFont);
+            } finally {
+              api.gdi32.DeleteObject(retryFont.hFont);
+            }
+            if (retryResult) {
+              const retryInkRatio = computeMaskInkRatio(retryResult.mask);
+              return retryInkRatio >= firstInkRatio ? retryResult : firstResult;
+            }
+          }
+        }
+      }
     }
 
-    if (oldFont) {
-      api.gdi32.SelectObject(textDC, oldFont);
-      oldFont = 0;
-    }
-    if (oldBmp) {
-      api.gdi32.SelectObject(textDC, oldBmp);
-      oldBmp = 0;
-    }
-
-    const bmiHeader = {
-      biSize: api.koffi.sizeof(api.types.BITMAPINFOHEADER),
-      biWidth: w,
-      biHeight: -h,
-      biPlanes: 1,
-      biBitCount: 32,
-      biCompression: BI_RGB,
-      biSizeImage: w * h * 4,
-      biXPelsPerMeter: 0,
-      biYPelsPerMeter: 0,
-      biClrUsed: 0,
-      biClrImportant: 0,
-    };
-    const rawBgra = Buffer.alloc(w * h * 4);
-    const lines = api.gdi32.GetDIBits(textDC, hBitmap, 0, h, rawBgra, bmiHeader, DIB_RGB_COLORS);
-    if (lines === 0) return null;
-
-    return {
-      width: w,
-      height: h,
-      mask: extractTextMaskFromBGRA(rawBgra, w, h),
-    };
+    return firstResult;
   } finally {
-    if (blackBrush) api.gdi32.DeleteObject(blackBrush);
-    if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
-    if (hFont) api.gdi32.DeleteObject(hFont);
-    if (oldBmp && textDC) api.gdi32.SelectObject(textDC, oldBmp);
-    if (hBitmap) api.gdi32.DeleteObject(hBitmap);
     if (textDC) api.gdi32.DeleteDC(textDC);
   }
 }

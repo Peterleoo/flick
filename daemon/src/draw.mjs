@@ -600,8 +600,8 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     `第 ${index} 个图形 strokeWidth`
   );
 
-  const measureTextFn =
-    typeof defaults.measureText === 'function' ? defaults.measureText : measureFallbackDrawText;
+  const hasCustomMeasure = typeof defaults.measureText === 'function';
+  const measureTextFn = hasCustomMeasure ? defaults.measureText : measureFallbackDrawText;
 
   if (type === 'text') {
     const parsedColor = parseDrawColor(shape.color, {
@@ -621,10 +621,14 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
     } catch {
       measured = null;
     }
+    const hasValidMeasuredWidth = Boolean(measured && isFiniteNum(measured.width) && measured.width > 0);
+    const rawMeasuredWidth = hasValidMeasuredWidth
+      ? Math.ceil(measured.width)
+      : measureFallbackDrawText(shape.text, fontSize).width;
     const measuredWidth =
-      measured && isFiniteNum(measured.width) && measured.width > 0
-        ? Math.ceil(measured.width)
-        : measureFallbackDrawText(shape.text, fontSize).width;
+      hasCustomMeasure && hasValidMeasuredWidth
+        ? applyDrawTextEstimateWidthFloor(rawMeasuredWidth, shape.text, fontSize)
+        : rawMeasuredWidth;
     const measuredHeight =
       measured && isFiniteNum(measured.height) && measured.height > 0
         ? Math.ceil(measured.height)
@@ -661,10 +665,14 @@ export function normalizeDrawShape(shape, index, defaults = {}) {
       } catch {
         measured = null;
       }
+      const hasValidTextWidth = Boolean(measured && isFiniteNum(measured.width) && measured.width > 0);
+      const rawTextWidth = hasValidTextWidth
+        ? Math.ceil(measured.width)
+        : measureFallbackDrawText(shape.text, fontSize).width;
       const textWidth =
-        measured && isFiniteNum(measured.width) && measured.width > 0
-          ? Math.ceil(measured.width)
-          : measureFallbackDrawText(shape.text, fontSize).width;
+        hasCustomMeasure && hasValidTextWidth
+          ? applyDrawTextEstimateWidthFloor(rawTextWidth, shape.text, fontSize)
+          : rawTextWidth;
       const textHeight =
         measured && isFiniteNum(measured.height) && measured.height > 0
           ? Math.ceil(measured.height)
@@ -1191,6 +1199,32 @@ export function estimateTextBox(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
   return { width, height };
 }
 
+const NATIVE_DRAW_TEXT_MIN_ESTIMATE_WIDTH_RATIO = 0.7;
+
+/**
+ * 对 native 测宽施加 estimate 宽度下限保护：
+ * 若实测宽度小于 estimateTextBox(text, fontSize).width 的 70%，取 estimate 宽度，
+ * 避免异常窄测宽导致 bounds 过小并裁切文字掩码。
+ */
+function applyDrawTextEstimateWidthFloor(
+  width,
+  text,
+  fontSize = DEFAULT_DRAW_FONT_SIZE,
+  maxWidth = MAX_DRAW_CANVAS_DIM
+) {
+  const rawW = Math.max(1, Math.ceil(width));
+  const capW = Math.max(1, Math.min(MAX_DRAW_CANVAS_DIM, Math.floor(maxWidth)));
+  if (typeof text !== 'string' || text.length === 0) {
+    return Math.min(capW, rawW);
+  }
+  const estWidth = estimateTextBox(text, fontSize).width;
+  const flooredEstWidth = Math.min(capW, estWidth);
+  if (rawW < estWidth * NATIVE_DRAW_TEXT_MIN_ESTIMATE_WIDTH_RATIO) {
+    return flooredEstWidth;
+  }
+  return Math.min(capW, rawW);
+}
+
 /**
  * 计算单个图形在屏幕绝对坐标系下的紧致包围盒。
  */
@@ -1262,13 +1296,17 @@ export function computeShapeBounds(shape) {
     };
   }
   if (shape.type === 'text') {
-    const box =
+    const hasMeasured =
       isFiniteNum(shape.measuredWidth) &&
       shape.measuredWidth > 0 &&
       isFiniteNum(shape.measuredHeight) &&
-      shape.measuredHeight > 0
-        ? { width: shape.measuredWidth, height: shape.measuredHeight }
-        : measureFallbackDrawText(shape.text, shape.fontSize);
+      shape.measuredHeight > 0;
+    const box = hasMeasured
+      ? {
+          width: applyDrawTextEstimateWidthFloor(shape.measuredWidth, shape.text, shape.fontSize),
+          height: shape.measuredHeight,
+        }
+      : measureFallbackDrawText(shape.text, shape.fontSize);
     return {
       left: Math.floor(shape.x - 2),
       top: Math.floor(shape.y - 2),
@@ -1441,7 +1479,7 @@ export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE)
 
 /**
  * 测量标注文字实际像素宽高：优先走与渲染相同的 native GDI 测宽路径，
- * 仅校验 height 与纯公式行高一致性（width 不再作为丢弃条件），
+ * 校验 height 与纯公式行高一致性；当 native 测宽小于 estimateTextBox 宽度的 70% 时取 estimate 宽度，
  * 仅当无 GDI、native 抛错/返回空或 height 与公式不一致时走按请求 fontSize 的 fallback。
  */
 export function measureDrawText(
@@ -1465,7 +1503,7 @@ export function measureDrawText(
       const m = native.measureDrawText({ text, fontSize: fs, maxWidth, maxHeight });
       if (isNativeDrawTextMeasureHeightValid(m, fb, { maxHeight })) {
         return {
-          width: Math.ceil(m.width),
+          width: applyDrawTextEstimateWidthFloor(m.width, text, fs, maxWidth),
           height: Math.ceil(m.height),
           fontSize: fs,
         };
@@ -2122,19 +2160,21 @@ function drawTextOnBuffer(
 ) {
   const lx = Math.floor(shape.x - ox);
   const ly = Math.floor(shape.y - oy);
-  const maxWidth = clipLocalRect
+  const requestedFontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
+  const estWidth = estimateTextBox(shape.text, requestedFontSize).width;
+  const availWidth = clipLocalRect
     ? Math.max(1, Math.min(width - Math.max(0, lx), clipLocalRect.right - lx))
     : Math.max(1, width - Math.max(0, lx));
-  const maxHeight = clipLocalRect
-    ? Math.max(1, Math.min(height - Math.max(0, ly), clipLocalRect.bottom - ly))
-    : Math.max(1, height - Math.max(0, ly));
-
-  const requestedFontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
+  const maxWidth = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(availWidth, estWidth));
   const lineCount = Math.max(1, String(shape.text ?? '').split(/\r?\n/).length);
   const formulaHeight = Math.min(
     MAX_DRAW_CANVAS_DIM,
     Math.max(1, lineCount * computeDrawTextLineHeight(requestedFontSize))
   );
+  const availHeight = clipLocalRect
+    ? Math.max(1, Math.min(height - Math.max(0, ly), clipLocalRect.bottom - ly))
+    : Math.max(1, height - Math.max(0, ly));
+  const maxHeight = Math.min(MAX_DRAW_CANVAS_DIM, Math.max(availHeight, formulaHeight));
   let raster = null;
   if (typeof textRasterizer === 'function') {
     try {
