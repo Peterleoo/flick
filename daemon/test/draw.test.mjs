@@ -8,6 +8,7 @@ import { BUILD_ID } from '../src/build.mjs';
 import {
   buildDrawPixelsBGRA,
   computeDrawBounds,
+  computeDrawTextLineHeight,
   computePersistPromptLayout,
   computeSaveCropBounds,
   createDrawManager,
@@ -33,6 +34,7 @@ import {
   parseDrawColor,
   PERSIST_PROMPT_ACTIONS,
   PERSIST_PROMPT_TITLE,
+  rasterizeFallbackDrawTextMask,
   slicePathByProgress,
   summarizeDrawShape,
   validateDrawRequest,
@@ -1150,10 +1152,10 @@ function createGdiStubTextPair() {
       if (lw > maxW) maxW = lw;
     }
     if (maxW === 0) return { width: 0, height: 0 };
-    const lineH = Math.ceil(fs * 1.3);
+    const lineH = computeDrawTextLineHeight(fs);
     return {
       width: maxW + 4,
-      height: lines.length * lineH + 4,
+      height: lines.length * lineH,
     };
   }
 
@@ -1328,6 +1330,11 @@ test('文字测宽与渲染宽差 <= 4px（stub GDI 同路径 + 回退 5x7 路�
       assert.equal(Math.abs(m.width - rasterDims.width), 0);
       assert.equal(Math.abs(m.height - rasterDims.height), 0);
 
+      const lineCount = s.text.split(/\r?\n/).length;
+      const expectedFormulaH = lineCount * (Math.ceil(s.fontSize * 1.4) + 4);
+      assert.equal(m.height, expectedFormulaH);
+      assert.equal(rasterDims.height, expectedFormulaH);
+
       const ink = measureRenderedInkBounds(bgra, bounds.width, bounds.height);
       assert.ok(ink);
       assert.ok(
@@ -1335,8 +1342,8 @@ test('文字测宽与渲染宽差 <= 4px（stub GDI 同路径 + 回退 5x7 路�
         `fallback 测宽(${m.width})与渲染墨迹宽(${ink.width})差应 <= 4px (text="${s.text}")`
       );
       assert.ok(
-        Math.abs(m.height - ink.height) <= 4,
-        `fallback 测高(${m.height})与渲染墨迹高(${ink.height})差应 <= 4px (text="${s.text}")`
+        ink.height > 0 && ink.height <= m.height,
+        `fallback 渲染墨迹高(${ink.height})应非空且落在公式测高(${m.height})内 (text="${s.text}")`
       );
     }
   } finally {
@@ -3049,7 +3056,7 @@ test('draw 文字恒定高度回归：同 fontSize 纯中文/中英混排/含 π
   const fontSize = 20;
   const mock = createMockWin32DrawTextApi({ tmHeightScale: 1.28 });
   const screenDC = 1;
-  const expectedLineH = Math.round(fontSize * 1.28) + 4; // tmHeight + 4
+  const expectedLineH = Math.ceil(fontSize * 1.4) + 4; // 纯公式 lineHeight = ceil(fontPx * 1.4) + 4
 
   const samples = [
     '纯中文标题',
@@ -3068,7 +3075,7 @@ test('draw 文字恒定高度回归：同 fontSize 纯中文/中英混排/含 π
   for (const text of samples) {
     const m = measureDrawTextGDI(mock.api, screenDC, { text, fontSize, maxWidth: 4096, maxHeight: 4096 });
     assert.ok(m && m.width > 0);
-    assert.equal(m.height, expectedLineH, `"${text}" measure height 应恒等于固定行高 ${expectedLineH}`);
+    assert.equal(m.height, expectedLineH, `"${text}" measure height 应恒等于公式行高 ${expectedLineH}`);
     measuredHeights.add(m.height);
 
     const r = rasterizeDrawTextMaskGDI(mock.api, screenDC, {
@@ -3079,13 +3086,13 @@ test('draw 文字恒定高度回归：同 fontSize 纯中文/中英混排/含 π
     });
     assert.ok(r && r.mask instanceof Uint8Array);
     assert.equal(r.width, m.width, `"${text}" raster width 应与 measure width 一致`);
-    assert.equal(r.height, expectedLineH, `"${text}" raster mask 高度应固定为行高 ${expectedLineH}`);
+    assert.equal(r.height, expectedLineH, `"${text}" raster mask 高度应固定为公式行高 ${expectedLineH}`);
     rasterHeights.add(r.height);
   }
 
   assert.equal(measuredHeights.size, 1, '同 fontSize 不同内容测高必须完全一致');
   assert.equal(rasterHeights.size, 1, '同 fontSize 不同内容掩码高度必须完全一致');
-  assert.ok(mock.getTextMetricsCallCount() >= samples.length * 2, '应通过 GetTextMetricsW 获取字体度量');
+  assert.equal(mock.getTextMetricsCallCount(), 0, '不再依赖 GetTextMetricsW tmHeight 决定高度');
 
   // 校验所有 DrawTextW 调用标志与初始 measureRect.right
   const calcCalls = mock.drawTextCalls.filter((c) => c.isCalcRect);
@@ -3121,13 +3128,12 @@ test('draw 文字恒定高度回归：同 fontSize 纯中文/中英混排/含 π
     assert.equal(bmp.h, expectedLineH, 'rasterize 建位图高度必须恒等于固定行高');
   }
 
-  // GetTextMetricsW 失败时回退到 fontPx 确定倍数，同 fontSize 各内容高度依然恒定
+  // 即使 GetTextMetricsW 失败或 tmHeight 异常，行高仍严格等于纯公式
   const fallbackMetricMock = createMockWin32DrawTextApi({ failGetTextMetrics: true });
-  const expectedFallbackLineH = Math.ceil(fontSize * 1.35) + 4;
   const fallbackHeights = new Set(
     samples.map((text) => measureDrawTextGDI(fallbackMetricMock.api, screenDC, { text, fontSize }).height)
   );
-  assert.deepEqual(Array.from(fallbackHeights), [expectedFallbackLineH]);
+  assert.deepEqual(Array.from(fallbackHeights), [expectedLineH]);
 
   // measureDrawTextWithDCGDI 直接校验多行文本：高度恒为 行数 * lineHeight
   const multiDc = mock.api.gdi32.CreateCompatibleDC(screenDC);
@@ -3145,7 +3151,7 @@ test('draw 增量逐字递增回归：逐字增加中英文与 π√ 时 measure
   const fontSize = 22;
   const mock = createMockWin32DrawTextApi({ tmHeightScale: 1.28 });
   const screenDC = 1;
-  const expectedLineH = Math.round(fontSize * 1.28) + 4;
+  const expectedLineH = Math.ceil(fontSize * 1.4) + 4;
 
   const { native: baseNative, calls } = createDrawNativeStub();
   const native = {
@@ -3258,8 +3264,8 @@ test('fallback 不降字号：native measure/rasterize 抛错或返回 null 时�
   const default18 = measureFallbackDrawText(sampleText, 18);
   assert.notEqual(expected40.height, default18.height, '前提：fontSize=40 与 18 的 fallback 高度必须不同');
   assert.notEqual(expected40.width, default18.width, '前提：fontSize=40 与 18 的 fallback 宽度必须不同');
-  assert.equal(default18.height, 20);
-  assert.equal(expected40.height, 42);
+  assert.equal(default18.height, Math.ceil(18 * 1.4) + 4);
+  assert.equal(expected40.height, Math.ceil(40 * 1.4) + 4);
 
   // 1. measureDrawText: native.measureDrawText 抛错与返回 null 均按请求 fontSize=40 回退
   const throwingNative = {
@@ -3361,5 +3367,181 @@ test('fallback 不降字号：native measure/rasterize 抛错或返回 null 时�
     } finally {
       drawManager.dispose();
     }
+  }
+});
+
+test('fontfix3 确定性防跳变回归：native measure/rasterize 交替返回 h56/h24/h20 与小 width 时，fontSize=40 逐字递增 height 恒定等于公式值且 fallback 高度等于公式', () => {
+  assert.equal(BUILD_ID, '2026-12-30-fontfix3');
+
+  // 1. 纯公式与 fallback measure/rasterize 高度严格一致
+  for (const fs of [12, 18, 20, 24, 32, 40, 64]) {
+    const formulaLineH = Math.ceil(fs * 1.4) + 4;
+    assert.equal(computeDrawTextLineHeight(fs), formulaLineH);
+
+    const fbSingle = measureFallbackDrawText('中文 ABC 123', fs);
+    const rasterSingle = rasterizeFallbackDrawTextMask('中文 ABC 123', fs);
+    assert.equal(fbSingle.height, formulaLineH, `fallback measure 单行高度应等于公式 (fs=${fs})`);
+    assert.equal(rasterSingle.height, formulaLineH, `fallback rasterize 单行高度应等于公式 (fs=${fs})`);
+    assert.equal(rasterSingle.width, fbSingle.width);
+    assert.equal(rasterSingle.mask.length, rasterSingle.width * rasterSingle.height);
+
+    const fbMulti = measureFallbackDrawText('Line 1\n第二行\nπ=3.14', fs);
+    const rasterMulti = rasterizeFallbackDrawTextMask('Line 1\n第二行\nπ=3.14', fs);
+    assert.equal(fbMulti.height, formulaLineH * 3, `fallback measure 三行高度应等于 3*公式 (fs=${fs})`);
+    assert.equal(rasterMulti.height, formulaLineH * 3, `fallback rasterize 三行高度应等于 3*公式 (fs=${fs})`);
+  }
+
+  // 2. measureDrawText 合理性校验：height 非公式（56/24/20）或 width < fallback 估宽 60% 时丢弃 native 走 fallback
+  const reqFontSize = 40;
+  const formulaH40 = Math.ceil(reqFontSize * 1.4) + 4; // 60
+  const probeText = '已知 r=√2, S=πr²';
+  const fbProbe = measureFallbackDrawText(probeText, reqFontSize);
+  assert.equal(fbProbe.height, formulaH40);
+
+  for (const badHeight of [56, 24, 20]) {
+    const m = measureDrawText(probeText, reqFontSize, {
+      native: { measureDrawText: () => ({ width: fbProbe.width, height: badHeight }) },
+    });
+    assert.equal(m.height, formulaH40, `native 返回 h=${badHeight} 应丢弃并用公式高度 ${formulaH40}`);
+    assert.equal(m.width, fbProbe.width, `native 返回 h=${badHeight} 应回退为 fallback 宽度`);
+    assert.equal(m.fontSize, reqFontSize);
+  }
+
+  const tinyWidth = Math.max(1, Math.floor(fbProbe.width * 0.59));
+  const mSmallW = measureDrawText(probeText, reqFontSize, {
+    native: { measureDrawText: () => ({ width: tinyWidth, height: formulaH40 }) },
+  });
+  assert.equal(mSmallW.height, formulaH40);
+  assert.equal(mSmallW.width, fbProbe.width, `native 返回小 width(${tinyWidth} < 60% of ${fbProbe.width}) 应丢弃用 fallback`);
+
+  const validNativeWidth = Math.ceil(fbProbe.width * 0.85);
+  const mValid = measureDrawText(probeText, reqFontSize, {
+    native: { measureDrawText: () => ({ width: validNativeWidth, height: formulaH40 }) },
+  });
+  assert.equal(mValid.height, formulaH40);
+  assert.equal(mValid.width, validNativeWidth, '合理 native 尺寸（公式高度且宽 >= 60% fallback）应被保留');
+
+  // 3. 模拟 native measure 与 rasterize 交替返回 h56 / h24 / h20 / 小 width / 正常值，
+  //    fontSize=40 逐字递增 draw（纯 text 与 rect label）返回 height 恒定等于 60
+  const chars = Array.from(probeText);
+  const prefixes = chars.map((_, i) => chars.slice(0, i + 1).join(''));
+  const faultModes = ['h56', 'h24', 'h20', 'smallW', 'ok'];
+
+  let measureIdx = 0;
+  let rasterIdx = 0;
+  const { native: baseNative, calls } = createDrawNativeStub();
+  const makeDimsForMode = (mode, text, fontSize) => {
+    const fb = measureFallbackDrawText(text, fontSize);
+    const validW = Math.max(Math.ceil(fb.width * 0.85), 1);
+    if (mode === 'h56') return { width: validW, height: 56 };
+    if (mode === 'h24') return { width: validW, height: 24 };
+    if (mode === 'h20') return { width: validW, height: 20 };
+    if (mode === 'smallW') return { width: Math.max(1, Math.floor(fb.width * 0.45)), height: formulaH40 };
+    return { width: validW, height: formulaH40 };
+  };
+
+  const flakyNative = {
+    ...baseNative,
+    measureDrawText({ text, fontSize }) {
+      const mode = faultModes[measureIdx++ % faultModes.length];
+      return makeDimsForMode(mode, text, fontSize);
+    },
+    renderDrawOverlay(hwnd, opts) {
+      const flakyRasterizer = (text, rasterOpts = {}) => {
+        // 故意与 measure 错位轮转，覆盖 measure 正常但 rasterize 异常（以及反向）组合
+        const mode = faultModes[(rasterIdx++ + 1) % faultModes.length];
+        const dims = makeDimsForMode(mode, text, rasterOpts.fontSize ?? reqFontSize);
+        const mask = new Uint8Array(dims.width * dims.height);
+        mask.fill(255);
+        return { width: dims.width, height: dims.height, mask };
+      };
+      const pixels =
+        typeof opts.renderPixels === 'function' ? opts.renderPixels(flakyRasterizer) : opts.pixels;
+      calls.push({
+        op: 'renderDrawOverlay',
+        hwnd,
+        x: opts.x,
+        y: opts.y,
+        width: opts.width,
+        height: opts.height,
+        shapes: opts.shapes,
+        pixels,
+      });
+      return true;
+    },
+  };
+
+  const drawManager = createDrawManager({ native: flakyNative });
+  try {
+    // 3a. 纯 text 图形逐字递增
+    let firstOverlayH = null;
+    for (const prefix of prefixes) {
+      const fb = measureFallbackDrawText(prefix, reqFontSize);
+      const mRes = drawManager.measure({ text: prefix, fontSize: reqFontSize });
+      assert.equal(mRes.statusCode, 200);
+      assert.equal(mRes.body.height, formulaH40, `measure("${prefix}") height 必须恒等于 ${formulaH40}`);
+      assert.ok(mRes.body.width >= Math.floor(fb.width * 0.6), `measure("${prefix}") width 不得异常偏小`);
+
+      const dRes = drawManager.draw({
+        id: 'fontfix3_typing_text',
+        shapes: [{ type: 'text', x: 80, y: 120, text: prefix, fontSize: reqFontSize }],
+      });
+      assert.equal(dRes.statusCode, 200);
+      assert.equal(dRes.body.build, '2026-12-30-fontfix3');
+      assert.equal(dRes.body.texts.length, 1);
+      const t = dRes.body.texts[0];
+      assert.equal(t.fontSize, reqFontSize);
+      assert.equal(t.height, formulaH40, `逐字 draw("${prefix}") 返回 height 必须恒等于 ${formulaH40}`);
+      assert.ok(
+        t.width >= Math.floor(fb.width * 0.6),
+        `逐字 draw("${prefix}") 返回 width(${t.width}) 不得小于 fallback 60% (${fb.width * 0.6})`
+      );
+
+      const lastRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      assert.ok(lastRender && lastRender.pixels.length > 0);
+      assert.ok(
+        measureRenderedInkBounds(lastRender.pixels, lastRender.width, lastRender.height),
+        `逐字 draw("${prefix}") 渲染像素不应为空`
+      );
+      if (firstOverlayH === null) {
+        firstOverlayH = lastRender.height;
+      } else {
+        assert.equal(
+          lastRender.height,
+          firstOverlayH,
+          `逐字递增时 overlay 总高度必须恒定 ("${prefix}": ${lastRender.height} vs ${firstOverlayH})`
+        );
+      }
+    }
+
+    // 3b. rect label 模式逐字递增
+    drawManager.clear({});
+    const pad = 8;
+    const expectedRectH = formulaH40 + pad * 2;
+    for (const prefix of prefixes) {
+      const fb = measureFallbackDrawText(prefix, reqFontSize);
+      const lRes = drawManager.draw({
+        id: 'fontfix3_typing_label',
+        shapes: [
+          {
+            type: 'rect',
+            x: 80,
+            y: 260,
+            text: prefix,
+            padding: pad,
+            fontSize: reqFontSize,
+            fill: '#2563eb',
+          },
+        ],
+      });
+      assert.equal(lRes.statusCode, 200);
+      assert.equal(lRes.body.build, '2026-12-30-fontfix3');
+      const lt = lRes.body.texts[0];
+      assert.equal(lt.height, formulaH40, `label draw("${prefix}") text height 必须恒等于 ${formulaH40}`);
+      assert.equal(lt.rect.height, expectedRectH, `label draw("${prefix}") rect height 必须恒等于 ${expectedRectH}`);
+      assert.ok(lt.width >= Math.floor(fb.width * 0.6));
+    }
+  } finally {
+    drawManager.dispose();
   }
 });

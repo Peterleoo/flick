@@ -9,11 +9,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodePngFromBgra } from './capture.mjs';
 import { BUILD_ID } from './build.mjs';
+import { computeDrawTextLineHeight } from './native.mjs';
 import {
   DEFAULT_USER_INPUT_POLL_INTERVAL_MS,
   INTERACTIVE_OVERLAY_EX_STYLE,
   OVERLAY_EX_STYLE,
 } from './indicator.mjs';
+
+export { computeDrawTextLineHeight };
 
 export const DEFAULT_DRAW_TTL_MS = 5000;
 export const MAX_DRAW_TTL_MS = 60000;
@@ -1322,8 +1325,42 @@ export function computeDrawBounds(shapes, { clipRect = null } = {}) {
   return { x: left, y: top, width, height };
 }
 
+const NATIVE_DRAW_TEXT_MIN_WIDTH_RATIO = 0.6;
+
 /**
- * 纯函数：使用内置 5x7 字形表精确计算回退栅格化文字的像素宽高（与 rasterizeFallbackDrawTextMask 共享完全一致的布局）。
+ * 校验 native measure / rasterize 返回尺寸是否合理：
+ * - height 必须与纯公式行高一致；
+ * - width 不得明显小于 fallback 估宽的 60%。
+ */
+function isNativeDrawTextDimsReasonable(
+  dims,
+  fallback,
+  { maxWidth = MAX_DRAW_CANVAS_DIM, maxHeight = MAX_DRAW_CANVAS_DIM } = {}
+) {
+  if (
+    !dims ||
+    !fallback ||
+    !isFiniteNum(dims.width) ||
+    !isFiniteNum(dims.height) ||
+    dims.width <= 0 ||
+    dims.height <= 0 ||
+    fallback.width <= 0 ||
+    fallback.height <= 0
+  ) {
+    return false;
+  }
+  const maxW = Math.max(1, Math.floor(maxWidth));
+  const maxH = Math.max(1, Math.floor(maxHeight));
+  const expectedHeight = Math.min(maxH, fallback.height);
+  const minValidWidth = Math.min(maxW, fallback.width) * NATIVE_DRAW_TEXT_MIN_WIDTH_RATIO;
+  const w = Math.ceil(dims.width);
+  const h = Math.ceil(dims.height);
+  return h === expectedHeight && w >= minValidWidth;
+}
+
+/**
+ * 纯函数：使用内置 5x7 字形表计算回退栅格化文字的像素宽高
+ * （高度统一采用纯公式 lineHeight = ceil(fontPx * 1.4) + 4，与 rasterizeFallbackDrawTextMask 及 GDI 路径完全一致）。
  */
 export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
   const fs = parseFontSize(fontSize);
@@ -1332,8 +1369,7 @@ export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE)
   const glyphH = 7;
   const gapCols = 1;
   const scale = Math.max(1, fs / glyphH);
-  const lineGapPx = Math.max(2, Math.round(fs * 0.28));
-  const linePxH = Math.ceil(glyphH * scale);
+  const lineHeight = computeDrawTextLineHeight(fs);
 
   let maxCols = 0;
   for (const line of lines) {
@@ -1344,15 +1380,13 @@ export function measureFallbackDrawText(text, fontSize = DEFAULT_DRAW_FONT_SIZE)
   if (maxCols === 0) return { width: 0, height: 0 };
 
   const width = Math.max(1, Math.ceil(maxCols * scale) + 2);
-  const height = Math.max(
-    1,
-    lines.length * linePxH + Math.max(0, lines.length - 1) * lineGapPx + 2
-  );
+  const height = Math.max(1, lines.length * lineHeight);
   return { width, height };
 }
 
 /**
- * 测量标注文字实际像素宽高：优先走与渲染相同的 native GDI 测宽路径，无 GDI 时回退内置 5x7 测宽。
+ * 测量标注文字实际像素宽高：优先走与渲染相同的 native GDI 测宽路径，
+ * 并对返回值做合理性校验（height 与公式不一致或 width 小于 fallback 估宽 60% 时丢弃走按请求 fontSize 的 fallback）。
  */
 export function measureDrawText(
   text,
@@ -1366,10 +1400,14 @@ export function measureDrawText(
   if (text.length === 0) {
     return { width: 0, height: 0, fontSize: fs };
   }
+  const fb = measureFallbackDrawText(text, fs);
+  if (fb.width <= 0 || fb.height <= 0) {
+    return { width: 0, height: 0, fontSize: fs };
+  }
   if (native && typeof native.measureDrawText === 'function') {
     try {
       const m = native.measureDrawText({ text, fontSize: fs, maxWidth, maxHeight });
-      if (m && isFiniteNum(m.width) && m.width > 0 && isFiniteNum(m.height) && m.height > 0) {
+      if (isNativeDrawTextDimsReasonable(m, fb, { maxWidth, maxHeight })) {
         return {
           width: Math.ceil(m.width),
           height: Math.ceil(m.height),
@@ -1380,12 +1418,12 @@ export function measureDrawText(
       // 回退到内置 5x7 测宽
     }
   }
-  const fb = measureFallbackDrawText(text, fs);
   return { width: fb.width, height: fb.height, fontSize: fs };
 }
 
 /**
- * 纯函数：使用内置 5x7 字形表（含超采样抗锯齿）栅格化标注文字为灰度掩码（0..255）。
+ * 纯函数：使用内置 5x7 字形表（含超采样抗锯齿）栅格化标注文字为灰度掩码（0..255），
+ * 行高统一采用纯公式 lineHeight = ceil(fontPx * 1.4) + 4 并在行内垂直居中。
  */
 export function rasterizeFallbackDrawTextMask(text, fontSize = DEFAULT_DRAW_FONT_SIZE) {
   const fs = parseFontSize(fontSize);
@@ -1394,8 +1432,8 @@ export function rasterizeFallbackDrawTextMask(text, fontSize = DEFAULT_DRAW_FONT
   const glyphH = 7;
   const gapCols = 1;
   const scale = Math.max(1, fs / glyphH);
-  const lineGapPx = Math.max(2, Math.round(fs * 0.28));
   const linePxH = Math.ceil(glyphH * scale);
+  const lineHeight = computeDrawTextLineHeight(fs);
 
   const lineGlyphs = lines.map((line) =>
     Array.from(line).map((ch) => {
@@ -1418,20 +1456,18 @@ export function rasterizeFallbackDrawTextMask(text, fontSize = DEFAULT_DRAW_FONT
   if (maxCols === 0) return { width: 0, height: 0, mask: new Uint8Array(0) };
 
   const width = Math.max(1, Math.ceil(maxCols * scale) + 2);
-  const height = Math.max(
-    1,
-    lines.length * linePxH + Math.max(0, lines.length - 1) * lineGapPx + 2
-  );
+  const height = Math.max(1, lines.length * lineHeight);
   const mask = new Uint8Array(width * height);
   const sub = 2;
   const invSub2 = 1 / (sub * sub);
   const stride = glyphW + gapCols;
+  const lineOffsetY = Math.max(0, Math.floor((lineHeight - linePxH) / 2));
 
   for (let lineIdx = 0; lineIdx < lineGlyphs.length; lineIdx++) {
     const glyphs = lineGlyphs[lineIdx];
     if (glyphs.length === 0) continue;
     const totalCols = glyphs.length * glyphW + (glyphs.length - 1) * gapCols;
-    const lineTop = 1 + lineIdx * (linePxH + lineGapPx);
+    const lineTop = lineIdx * lineHeight + lineOffsetY;
     const yStart = Math.max(0, lineTop);
     const yEnd = Math.min(height - 1, lineTop + linePxH);
     const xEnd = Math.min(width - 1, Math.ceil(1 + totalCols * scale));
@@ -2038,6 +2074,7 @@ function drawTextOnBuffer(
     : Math.max(1, height - Math.max(0, ly));
 
   const requestedFontSize = parseFontSize(shape.fontSize, DEFAULT_DRAW_FONT_SIZE);
+  const fbDims = measureFallbackDrawText(shape.text, requestedFontSize);
   let raster = null;
   if (typeof textRasterizer === 'function') {
     try {
@@ -2050,7 +2087,14 @@ function drawTextOnBuffer(
       raster = null;
     }
   }
-  if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) {
+  const rasterValid =
+    raster &&
+    raster.mask &&
+    Number.isInteger(raster.width) &&
+    Number.isInteger(raster.height) &&
+    isNativeDrawTextDimsReasonable(raster, fbDims) &&
+    raster.mask.length >= raster.width * raster.height;
+  if (!rasterValid) {
     raster = rasterizeFallbackDrawTextMask(shape.text, requestedFontSize);
   }
   if (!raster || !raster.mask || raster.width <= 0 || raster.height <= 0) return;

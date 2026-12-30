@@ -989,9 +989,18 @@ function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, padding
 }
 
 const DRAW_TEXT_FONT_FAMILIES = Object.freeze(['Microsoft YaHei UI', 'Segoe UI']);
-const DRAW_TEXT_FALLBACK_LINE_HEIGHT_RATIO = 1.35;
+const DRAW_TEXT_LINE_HEIGHT_RATIO = 1.4;
 const DRAW_TEXT_PAD_X = 4;
 const DRAW_TEXT_PAD_Y = 4;
+
+/**
+ * 纯公式计算单行标注文字固定像素行高：ceil(fontPx * 1.4) + 4。
+ * measure、rasterize 与 fallback 三处统一使用同一公式，不依赖 GDI GetTextMetricsW。
+ */
+export function computeDrawTextLineHeight(fontPx = 18) {
+  const px = Math.max(8, Math.min(128, Math.round(Number(fontPx) || 18)));
+  return Math.ceil(px * DRAW_TEXT_LINE_HEIGHT_RATIO) + DRAW_TEXT_PAD_Y;
+}
 
 /**
  * 创建标注文字统一使用的 Windows GDI 字体（测宽与渲染共用同一字体参数）。
@@ -1022,52 +1031,16 @@ function createDrawTextFontGDI(api, fontPx) {
 }
 
 /**
- * 基于当前 DC 选入字体的度量（GetTextMetricsW tmHeight，失败时回退 fontPx 确定倍数）
- * 计算单行固定像素行高，确保同一 fontSize 下不同字符内容高度恒定。
+ * 按纯公式 lineHeight = ceil(fontPx * 1.4) + 4 计算单行固定像素行高，
+ * 不再调用 GetTextMetricsW，确保同一 fontSize 下不同字符内容高度恒定。
  */
-export function getDrawTextLineHeightGDI(api, textDC, fontPx = 18) {
-  const px = Math.max(8, Math.min(128, Math.round(Number(fontPx) || 18)));
-  let baseHeight = 0;
-  if (api?.gdi32 && typeof api.gdi32.GetTextMetricsW === 'function') {
-    const tm = {
-      tmHeight: 0,
-      tmAscent: 0,
-      tmDescent: 0,
-      tmInternalLeading: 0,
-      tmExternalLeading: 0,
-      tmAveCharWidth: 0,
-      tmMaxCharWidth: 0,
-      tmWeight: 0,
-      tmOverhang: 0,
-      tmDigitizedAspectX: 0,
-      tmDigitizedAspectY: 0,
-      tmFirstChar: 0,
-      tmLastChar: 0,
-      tmDefaultChar: 0,
-      tmBreakChar: 0,
-      tmItalic: 0,
-      tmUnderlined: 0,
-      tmStruckOut: 0,
-      tmPitchAndFamily: 0,
-      tmCharSet: 0,
-    };
-    try {
-      if (api.gdi32.GetTextMetricsW(textDC, tm) && Number.isFinite(tm.tmHeight) && tm.tmHeight > 0) {
-        baseHeight = Math.ceil(tm.tmHeight);
-      }
-    } catch {
-      baseHeight = 0;
-    }
-  }
-  if (!(baseHeight > 0)) {
-    baseHeight = Math.ceil(px * DRAW_TEXT_FALLBACK_LINE_HEIGHT_RATIO);
-  }
-  return baseHeight + DRAW_TEXT_PAD_Y;
+export function getDrawTextLineHeightGDI(_api, _textDC, fontPx = 18) {
+  return computeDrawTextLineHeight(fontPx);
 }
 
 /**
  * 在已选入标注字体的 GDI DC 上计算文字像素尺寸：
- * - 高度由字体度量（GetTextMetricsW tmHeight 或 fontPx 确定倍数）决定，与文本内容无关；
+ * - 高度由纯公式 lineHeight = ceil(fontPx * 1.4) + 4 决定，与文本内容和 GDI 度量无关；
  * - 宽度逐行用 DrawTextW(DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX) 测量，且 measureRect.right 给足 maxWidth。
  * 供 measureDrawTextGDI 与 rasterizeDrawTextMaskGDI 共用，确保测宽与渲染一致。
  */
@@ -2425,7 +2398,7 @@ export function createNative() {
     },
 
     /**
-     * 使用与 renderDrawOverlay 相同的 Windows GDI 字体、GetTextMetricsW 固定行高与 DrawTextW(DT_CALCRECT | DT_SINGLELINE) 路径测量文字实际像素宽高。
+     * 使用与 renderDrawOverlay 相同的 Windows GDI 字体、纯公式固定行高与 DrawTextW(DT_CALCRECT | DT_SINGLELINE) 路径测量文字实际像素宽高。
      */
     measureDrawText({ text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 } = {}) {
       const cleanText = typeof text === 'string' ? text : '';
