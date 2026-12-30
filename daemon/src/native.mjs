@@ -150,6 +150,15 @@ const DT_SINGLELINE = 0x00000020;
 const DT_CALCRECT = 0x00000400;
 const DT_NOPREFIX = 0x00000800;
 const DT_END_ELLIPSIS = 0x00008000;
+
+export const DRAW_TEXT_DT = Object.freeze({
+  LEFT: DT_LEFT,
+  CENTER: DT_CENTER,
+  VCENTER: DT_VCENTER,
+  SINGLELINE: DT_SINGLELINE,
+  CALCRECT: DT_CALCRECT,
+  NOPREFIX: DT_NOPREFIX,
+});
 const FW_SEMIBOLD = 600;
 const FW_BOLD = 700;
 const DEFAULT_CHARSET = 1;
@@ -250,6 +259,29 @@ export function ensureWin32Bindings() {
     bmiColors: koffi.array('uint32', 1),
   });
 
+  const TEXTMETRICW = koffi.struct('TEXTMETRICW', {
+    tmHeight: 'int32',
+    tmAscent: 'int32',
+    tmDescent: 'int32',
+    tmInternalLeading: 'int32',
+    tmExternalLeading: 'int32',
+    tmAveCharWidth: 'int32',
+    tmMaxCharWidth: 'int32',
+    tmWeight: 'int32',
+    tmOverhang: 'int32',
+    tmDigitizedAspectX: 'int32',
+    tmDigitizedAspectY: 'int32',
+    tmFirstChar: 'uint16',
+    tmLastChar: 'uint16',
+    tmDefaultChar: 'uint16',
+    tmBreakChar: 'uint16',
+    tmItalic: 'uint8',
+    tmUnderlined: 'uint8',
+    tmStruckOut: 'uint8',
+    tmPitchAndFamily: 'uint8',
+    tmCharSet: 'uint8',
+  });
+
   const POINT = koffi.struct('POINT', {
     x: 'int32',
     y: 'int32',
@@ -345,6 +377,7 @@ export function ensureWin32Bindings() {
       INPUT,
       BITMAPINFOHEADER,
       BITMAPINFO,
+      TEXTMETRICW,
       EnumWindowsProc,
     },
     user32: {
@@ -472,6 +505,9 @@ export function ensureWin32Bindings() {
       CreateSolidBrush: gdi32.func('uintptr __stdcall CreateSolidBrush(uint32 color)'),
       CreateFontW: gdi32.func(
         'uintptr __stdcall CreateFontW(int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight, uint32 bItalic, uint32 bUnderline, uint32 bStrikeOut, uint32 iCharSet, uint32 iOutPrecision, uint32 iClipPrecision, uint32 iQuality, uint32 iPitchAndFamily, str16 pszFaceName)'
+      ),
+      GetTextMetricsW: gdi32.func(
+        'bool __stdcall GetTextMetricsW(uintptr hdc, _Out_ TEXTMETRICW *lptm)'
       ),
       SetTextColor: gdi32.func('uint32 __stdcall SetTextColor(uintptr hdc, uint32 color)'),
       SetBkMode: gdi32.func('int __stdcall SetBkMode(uintptr hdc, int mode)'),
@@ -953,6 +989,9 @@ function rasterizeBadgeTextMaskGDI(api, screenDC, { width, height, text, padding
 }
 
 const DRAW_TEXT_FONT_FAMILIES = Object.freeze(['Microsoft YaHei UI', 'Segoe UI']);
+const DRAW_TEXT_FALLBACK_LINE_HEIGHT_RATIO = 1.35;
+const DRAW_TEXT_PAD_X = 4;
+const DRAW_TEXT_PAD_Y = 4;
 
 /**
  * 创建标注文字统一使用的 Windows GDI 字体（测宽与渲染共用同一字体参数）。
@@ -983,26 +1022,91 @@ function createDrawTextFontGDI(api, fontPx) {
 }
 
 /**
- * 在已选入标注字体的 GDI DC 上用 DrawTextW(DT_CALCRECT | DT_NOPREFIX) 计算文字像素尺寸。
- * 供 measureDrawTextGDI 与 rasterizeDrawTextMaskGDI 共用，确保测宽与渲染一致。
+ * 基于当前 DC 选入字体的度量（GetTextMetricsW tmHeight，失败时回退 fontPx 确定倍数）
+ * 计算单行固定像素行高，确保同一 fontSize 下不同字符内容高度恒定。
  */
-function measureDrawTextWithDCGDI(
-  api,
-  textDC,
-  cleanText,
-  { maxWidth = 4096, maxHeight = 4096 } = {}
-) {
-  const measureRect = { left: 0, top: 0, right: 0, bottom: 0 };
-  api.user32.DrawTextW(textDC, cleanText, -1, measureRect, DT_CALCRECT | DT_NOPREFIX);
-  const w = Math.max(1, Math.min(Math.floor(maxWidth), measureRect.right - measureRect.left + 4));
-  const h = Math.max(1, Math.min(Math.floor(maxHeight), measureRect.bottom - measureRect.top + 4));
-  return { width: w, height: h };
+export function getDrawTextLineHeightGDI(api, textDC, fontPx = 18) {
+  const px = Math.max(8, Math.min(128, Math.round(Number(fontPx) || 18)));
+  let baseHeight = 0;
+  if (api?.gdi32 && typeof api.gdi32.GetTextMetricsW === 'function') {
+    const tm = {
+      tmHeight: 0,
+      tmAscent: 0,
+      tmDescent: 0,
+      tmInternalLeading: 0,
+      tmExternalLeading: 0,
+      tmAveCharWidth: 0,
+      tmMaxCharWidth: 0,
+      tmWeight: 0,
+      tmOverhang: 0,
+      tmDigitizedAspectX: 0,
+      tmDigitizedAspectY: 0,
+      tmFirstChar: 0,
+      tmLastChar: 0,
+      tmDefaultChar: 0,
+      tmBreakChar: 0,
+      tmItalic: 0,
+      tmUnderlined: 0,
+      tmStruckOut: 0,
+      tmPitchAndFamily: 0,
+      tmCharSet: 0,
+    };
+    try {
+      if (api.gdi32.GetTextMetricsW(textDC, tm) && Number.isFinite(tm.tmHeight) && tm.tmHeight > 0) {
+        baseHeight = Math.ceil(tm.tmHeight);
+      }
+    } catch {
+      baseHeight = 0;
+    }
+  }
+  if (!(baseHeight > 0)) {
+    baseHeight = Math.ceil(px * DRAW_TEXT_FALLBACK_LINE_HEIGHT_RATIO);
+  }
+  return baseHeight + DRAW_TEXT_PAD_Y;
 }
 
 /**
- * Windows GDI 标注文字测宽（与 rasterizeDrawTextMaskGDI 共用同一 GDI 字体与 DrawTextW 测宽路径）。
+ * 在已选入标注字体的 GDI DC 上计算文字像素尺寸：
+ * - 高度由字体度量（GetTextMetricsW tmHeight 或 fontPx 确定倍数）决定，与文本内容无关；
+ * - 宽度逐行用 DrawTextW(DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX) 测量，且 measureRect.right 给足 maxWidth。
+ * 供 measureDrawTextGDI 与 rasterizeDrawTextMaskGDI 共用，确保测宽与渲染一致。
  */
-function measureDrawTextGDI(
+export function measureDrawTextWithDCGDI(
+  api,
+  textDC,
+  cleanText,
+  { fontPx = 18, maxWidth = 4096, maxHeight = 4096 } = {}
+) {
+  const maxW = Math.max(1, Math.floor(maxWidth));
+  const maxH = Math.max(1, Math.floor(maxHeight));
+  const lineHeight = getDrawTextLineHeightGDI(api, textDC, fontPx);
+  const lines = String(cleanText ?? '').split(/\r?\n/);
+
+  let maxLineW = 0;
+  for (const line of lines) {
+    if (!line) continue;
+    const measureRect = { left: 0, top: 0, right: maxW, bottom: lineHeight };
+    const ret = api.user32.DrawTextW(
+      textDC,
+      line,
+      -1,
+      measureRect,
+      DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX
+    );
+    if (ret === 0) continue;
+    const lineW = Math.max(0, measureRect.right - measureRect.left);
+    if (lineW > maxLineW) maxLineW = lineW;
+  }
+
+  const w = Math.max(1, Math.min(maxW, maxLineW + DRAW_TEXT_PAD_X));
+  const h = Math.max(1, Math.min(maxH, lines.length * lineHeight));
+  return { width: w, height: h, lineHeight };
+}
+
+/**
+ * Windows GDI 标注文字测宽（与 rasterizeDrawTextMaskGDI 共用同一 GDI 字体、固定行高与 DrawTextW 单行测宽路径）。
+ */
+export function measureDrawTextGDI(
   api,
   screenDC,
   { text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 }
@@ -1024,7 +1128,12 @@ function measureDrawTextGDI(
     if (!hFont) return null;
     oldFont = api.gdi32.SelectObject(textDC, hFont);
 
-    return measureDrawTextWithDCGDI(api, textDC, cleanText, { maxWidth, maxHeight });
+    const { width, height } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
+      fontPx,
+      maxWidth,
+      maxHeight,
+    });
+    return { width, height };
   } finally {
     if (oldFont && textDC) api.gdi32.SelectObject(textDC, oldFont);
     if (hFont) api.gdi32.DeleteObject(hFont);
@@ -1033,9 +1142,9 @@ function measureDrawTextGDI(
 }
 
 /**
- * Windows GDI 标注文字掩码栅格化（支持中英文与任意字号，供 renderDrawOverlay 使用）。
+ * Windows GDI 标注文字掩码栅格化（支持中英文与任意字号，固定行高 + DT_SINGLELINE | DT_VCENTER 绘制不拉伸，供 renderDrawOverlay 使用）。
  */
-function rasterizeDrawTextMaskGDI(
+export function rasterizeDrawTextMaskGDI(
   api,
   screenDC,
   { text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 }
@@ -1059,7 +1168,8 @@ function rasterizeDrawTextMaskGDI(
     if (!hFont) return null;
     oldFont = api.gdi32.SelectObject(textDC, hFont);
 
-    const { width: w, height: h } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
+    const { width: w, height: h, lineHeight } = measureDrawTextWithDCGDI(api, textDC, cleanText, {
+      fontPx,
       maxWidth,
       maxHeight,
     });
@@ -1074,13 +1184,21 @@ function rasterizeDrawTextMaskGDI(
 
     api.gdi32.SetBkMode(textDC, TRANSPARENT);
     api.gdi32.SetTextColor(textDC, rgbToColorRef([255, 255, 255]));
-    api.user32.DrawTextW(
-      textDC,
-      cleanText,
-      -1,
-      { left: 0, top: 0, right: w, bottom: h },
-      DT_LEFT | DT_NOPREFIX
-    );
+
+    const textLines = cleanText.split(/\r?\n/);
+    for (let i = 0; i < textLines.length; i++) {
+      const line = textLines[i];
+      if (!line) continue;
+      const top = i * lineHeight;
+      if (top >= h) break;
+      api.user32.DrawTextW(
+        textDC,
+        line,
+        -1,
+        { left: 0, top, right: w, bottom: top + lineHeight },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+      );
+    }
 
     if (oldFont) {
       api.gdi32.SelectObject(textDC, oldFont);
@@ -2307,7 +2425,7 @@ export function createNative() {
     },
 
     /**
-     * 使用与 renderDrawOverlay 相同的 Windows GDI 字体与 DrawTextW(DT_CALCRECT) 路径测量文字实际像素宽高。
+     * 使用与 renderDrawOverlay 相同的 Windows GDI 字体、GetTextMetricsW 固定行高与 DrawTextW(DT_CALCRECT | DT_SINGLELINE) 路径测量文字实际像素宽高。
      */
     measureDrawText({ text, fontSize = 18, maxWidth = 4096, maxHeight = 4096 } = {}) {
       const cleanText = typeof text === 'string' ? text : '';

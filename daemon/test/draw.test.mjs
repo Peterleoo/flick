@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -41,6 +42,13 @@ import {
   OVERLAY_EX_STYLE,
   WS_EX,
 } from '../src/indicator.mjs';
+import {
+  DRAW_TEXT_DT,
+  getDrawTextLineHeightGDI,
+  measureDrawTextGDI,
+  measureDrawTextWithDCGDI,
+  rasterizeDrawTextMaskGDI,
+} from '../src/native.mjs';
 import { SafetyManager, VK_ESCAPE } from '../src/safety.mjs';
 import { createDaemonServer, listenDaemonServer } from '../src/server.mjs';
 
@@ -2019,7 +2027,10 @@ test('path 逐帧动画（animateMs）：约 30fps 帧递增、TTL 从动画完�
 
 test('persist=true：不随 TTL 消失（含动画完成不消失与参数校验）', async () => {
   assert.equal(DEFAULT_PERSIST_PROMPT_TIMEOUT_MS, 15000);
-  assert.equal(DEFAULT_DRAW_SAVES_DIR, 'F:\\flick\\saves');
+  assert.equal(
+    DEFAULT_DRAW_SAVES_DIR,
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'saves')
+  );
   assert.equal(PERSIST_PROMPT_TITLE, '保留这幅标注？');
   assert.deepEqual(
     PERSIST_PROMPT_ACTIONS.map((a) => `${a.id}:${a.label}`),
@@ -2860,6 +2871,380 @@ test('同 id 增量更新 animateMs：内容未变不重播（直接静态显示
     });
     assert.equal(diffId.body.animateMs, 200, '不同 id 绘制相同图形应正常播动画');
     assert.equal(drawManager.getActiveGroups().find((g) => g.id === 'board_other').animating, true);
+  } finally {
+    drawManager.dispose();
+  }
+});
+
+/**
+ * 构造模拟 Windows GDI 行为的 mock api：
+ * - GetTextMetricsW 返回仅依赖 fontPx 的恒定 tmHeight；
+ * - DrawTextW(DT_CALCRECT) 故意按文本内容（ASCII/中文/π/√）写入不同 rect.bottom，
+ *   且若缺少 DT_SINGLELINE 或 rect.right <= 0 会模拟折行放大高度，用以验证修复后高度不再随文本内容跳变。
+ */
+function createMockWin32DrawTextApi({ tmHeightScale = 1.28, failGetTextMetrics = false } = {}) {
+  let nextHandle = 100;
+  const fonts = new Map(); // hFont -> { fontPx }
+  const bitmaps = new Map(); // hBmp -> { w, h, bgra }
+  const dcs = new Map(); // hDC -> { fontPx, hBmp }
+  const drawTextCalls = [];
+  const bitmapCreations = [];
+  let getTextMetricsCalls = 0;
+
+  const api = {
+    koffi: {
+      sizeof: () => 40,
+    },
+    types: {
+      BITMAPINFOHEADER: 'BITMAPINFOHEADER',
+    },
+    gdi32: {
+      CreateCompatibleDC() {
+        const dc = ++nextHandle;
+        dcs.set(dc, { fontPx: 18, hBmp: 0 });
+        return dc;
+      },
+      DeleteDC(dc) {
+        dcs.delete(dc);
+        return true;
+      },
+      CreateFontW(cHeight) {
+        const hFont = ++nextHandle;
+        fonts.set(hFont, { fontPx: Math.max(1, Math.abs(cHeight)) });
+        return hFont;
+      },
+      SelectObject(dc, hObj) {
+        const state = dcs.get(dc);
+        if (!state) return 0;
+        if (fonts.has(hObj)) {
+          const prev = state.hFont ?? 0;
+          state.hFont = hObj;
+          state.fontPx = fonts.get(hObj).fontPx;
+          return prev;
+        }
+        if (bitmaps.has(hObj)) {
+          const prev = state.hBmp ?? 0;
+          state.hBmp = hObj;
+          return prev;
+        }
+        return 0;
+      },
+      DeleteObject(hObj) {
+        fonts.delete(hObj);
+        bitmaps.delete(hObj);
+        return true;
+      },
+      GetTextMetricsW(dc, tm) {
+        getTextMetricsCalls += 1;
+        if (failGetTextMetrics) return false;
+        const state = dcs.get(dc);
+        const px = state?.fontPx ?? 18;
+        tm.tmHeight = Math.round(px * tmHeightScale);
+        tm.tmAscent = Math.round(px * 1.0);
+        tm.tmDescent = Math.max(1, tm.tmHeight - tm.tmAscent);
+        return true;
+      },
+      CreateCompatibleBitmap(_screenDC, w, h) {
+        const hBmp = ++nextHandle;
+        bitmaps.set(hBmp, { w, h, bgra: Buffer.alloc(w * h * 4) });
+        bitmapCreations.push({ w, h });
+        return hBmp;
+      },
+      CreateSolidBrush() {
+        return ++nextHandle;
+      },
+      SetBkMode() {
+        return 1;
+      },
+      SetTextColor() {
+        return 0;
+      },
+      GetDIBits(_dc, hBmp, _start, cLines, outBuf) {
+        const bmp = bitmaps.get(hBmp);
+        if (!bmp) return 0;
+        bmp.bgra.copy(outBuf, 0, 0, Math.min(outBuf.length, bmp.bgra.length));
+        return cLines;
+      },
+    },
+    user32: {
+      FillRect(dc, _rect, _brush) {
+        const state = dcs.get(dc);
+        const bmp = state ? bitmaps.get(state.hBmp) : null;
+        if (bmp) bmp.bgra.fill(0);
+        return 1;
+      },
+      DrawTextW(dc, text, _cch, rect, format) {
+        const state = dcs.get(dc);
+        const px = state?.fontPx ?? 18;
+        const initialRect = { ...rect };
+        const isCalcRect = (format & DRAW_TEXT_DT.CALCRECT) !== 0;
+        const isSingleLine = (format & DRAW_TEXT_DT.SINGLELINE) !== 0;
+        drawTextCalls.push({ text, initialRect, format, isCalcRect });
+
+        const str = String(text ?? '');
+        let textW = 0;
+        let hasCjk = false;
+        let hasTallMath = false;
+        for (const ch of Array.from(str)) {
+          const cp = ch.codePointAt(0) ?? 0;
+          if (ch === 'π' || ch === '√' || ch === '²') {
+            hasTallMath = true;
+            textW += Math.round(px * 0.9);
+          } else if (cp > 0x7f) {
+            hasCjk = true;
+            textW += Math.round(px * 1.0);
+          } else {
+            textW += Math.round(px * 0.58);
+          }
+        }
+
+        // 模拟 Windows GDI 按字体回退产生的内容相关行高，以及无 DT_SINGLELINE / right=0 时的折行膨胀
+        let contentH = Math.round(px * 1.05);
+        if (hasCjk) contentH = Math.round(px * 1.28);
+        if (hasTallMath) contentH = Math.round(px * 1.65);
+        if (!isSingleLine && initialRect.right <= 0 && Array.from(str).length > 1) {
+          contentH *= Math.min(4, Array.from(str).length);
+        }
+
+        if (isCalcRect) {
+          rect.right = rect.left + textW;
+          rect.bottom = rect.top + contentH;
+          return contentH;
+        }
+
+        // 渲染阶段：在 rect 垂直居中带写入白字像素，模拟 DT_SINGLELINE | DT_VCENTER 不拉伸绘制
+        const bmp = state ? bitmaps.get(state.hBmp) : null;
+        if (bmp && textW > 0) {
+          const midY = Math.floor((rect.top + rect.bottom) / 2);
+          const halfGlyph = Math.max(2, Math.floor(px * 0.35));
+          const y0 = Math.max(0, midY - halfGlyph);
+          const y1 = Math.min(bmp.h - 1, midY + halfGlyph);
+          const x0 = Math.max(0, Math.min(bmp.w - 1, rect.left + 1));
+          const x1 = Math.min(bmp.w - 1, Math.max(x0, Math.min(rect.right - 1, rect.left + textW)));
+          for (let y = y0; y <= y1; y++) {
+            for (let x = x0; x <= x1; x++) {
+              const off = (y * bmp.w + x) * 4;
+              bmp.bgra[off] = 255;
+              bmp.bgra[off + 1] = 255;
+              bmp.bgra[off + 2] = 255;
+              bmp.bgra[off + 3] = 255;
+            }
+          }
+        }
+        return rect.bottom - rect.top;
+      },
+    },
+  };
+
+  return {
+    api,
+    drawTextCalls,
+    bitmapCreations,
+    getTextMetricsCallCount: () => getTextMetricsCalls,
+  };
+}
+
+test('draw 文字恒定高度回归：同 fontSize 纯中文/中英混排/含 π√ 符号测高与栅格化高度完全一致', () => {
+  const fontSize = 20;
+  const mock = createMockWin32DrawTextApi({ tmHeightScale: 1.28 });
+  const screenDC = 1;
+  const expectedLineH = Math.round(fontSize * 1.28) + 4; // tmHeight + 4
+
+  const samples = [
+    '纯中文标题',
+    'English Only',
+    '中英混排 Area 123',
+    'π ≈ 3.14159',
+    '√2 ≈ 1.414',
+    '圆面积 S = πr², r = √2',
+    'a',
+    '√',
+  ];
+
+  const measuredHeights = new Set();
+  const rasterHeights = new Set();
+
+  for (const text of samples) {
+    const m = measureDrawTextGDI(mock.api, screenDC, { text, fontSize, maxWidth: 4096, maxHeight: 4096 });
+    assert.ok(m && m.width > 0);
+    assert.equal(m.height, expectedLineH, `"${text}" measure height 应恒等于固定行高 ${expectedLineH}`);
+    measuredHeights.add(m.height);
+
+    const r = rasterizeDrawTextMaskGDI(mock.api, screenDC, {
+      text,
+      fontSize,
+      maxWidth: 4096,
+      maxHeight: 4096,
+    });
+    assert.ok(r && r.mask instanceof Uint8Array);
+    assert.equal(r.width, m.width, `"${text}" raster width 应与 measure width 一致`);
+    assert.equal(r.height, expectedLineH, `"${text}" raster mask 高度应固定为行高 ${expectedLineH}`);
+    rasterHeights.add(r.height);
+  }
+
+  assert.equal(measuredHeights.size, 1, '同 fontSize 不同内容测高必须完全一致');
+  assert.equal(rasterHeights.size, 1, '同 fontSize 不同内容掩码高度必须完全一致');
+  assert.ok(mock.getTextMetricsCallCount() >= samples.length * 2, '应通过 GetTextMetricsW 获取字体度量');
+
+  // 校验所有 DrawTextW 调用标志与初始 measureRect.right
+  const calcCalls = mock.drawTextCalls.filter((c) => c.isCalcRect);
+  const paintCalls = mock.drawTextCalls.filter((c) => !c.isCalcRect);
+  assert.equal(calcCalls.length, samples.length * 2);
+  assert.equal(paintCalls.length, samples.length);
+
+  for (const c of calcCalls) {
+    assert.equal(
+      (c.format & (DRAW_TEXT_DT.CALCRECT | DRAW_TEXT_DT.SINGLELINE | DRAW_TEXT_DT.NOPREFIX)) ===
+        (DRAW_TEXT_DT.CALCRECT | DRAW_TEXT_DT.SINGLELINE | DRAW_TEXT_DT.NOPREFIX),
+      true,
+      `测宽 DrawTextW 必须含 DT_CALCRECT|DT_SINGLELINE|DT_NOPREFIX (text="${c.text}")`
+    );
+    assert.equal(c.initialRect.right, 4096, `测宽 measureRect.right 应给足 maxWidth (text="${c.text}")`);
+  }
+
+  for (const c of paintCalls) {
+    assert.equal(
+      (c.format & (DRAW_TEXT_DT.SINGLELINE | DRAW_TEXT_DT.VCENTER | DRAW_TEXT_DT.NOPREFIX)) ===
+        (DRAW_TEXT_DT.SINGLELINE | DRAW_TEXT_DT.VCENTER | DRAW_TEXT_DT.NOPREFIX),
+      true,
+      `绘制 DrawTextW 必须含 DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX (text="${c.text}")`
+    );
+    assert.equal(
+      c.initialRect.bottom - c.initialRect.top,
+      expectedLineH,
+      `绘制区域高度应固定为行高 ${expectedLineH} 不拉伸`
+    );
+  }
+
+  for (const bmp of mock.bitmapCreations) {
+    assert.equal(bmp.h, expectedLineH, 'rasterize 建位图高度必须恒等于固定行高');
+  }
+
+  // GetTextMetricsW 失败时回退到 fontPx 确定倍数，同 fontSize 各内容高度依然恒定
+  const fallbackMetricMock = createMockWin32DrawTextApi({ failGetTextMetrics: true });
+  const expectedFallbackLineH = Math.ceil(fontSize * 1.35) + 4;
+  const fallbackHeights = new Set(
+    samples.map((text) => measureDrawTextGDI(fallbackMetricMock.api, screenDC, { text, fontSize }).height)
+  );
+  assert.deepEqual(Array.from(fallbackHeights), [expectedFallbackLineH]);
+
+  // measureDrawTextWithDCGDI 直接校验多行文本：高度恒为 行数 * lineHeight
+  const multiDc = mock.api.gdi32.CreateCompatibleDC(screenDC);
+  const multiFont = mock.api.gdi32.CreateFontW(-fontSize);
+  mock.api.gdi32.SelectObject(multiDc, multiFont);
+  assert.equal(getDrawTextLineHeightGDI(mock.api, multiDc, fontSize), expectedLineH);
+  const twoLineA = measureDrawTextWithDCGDI(mock.api, multiDc, '纯中文\nEnglish', { fontPx: fontSize });
+  const twoLineB = measureDrawTextWithDCGDI(mock.api, multiDc, 'π=3.14\n√2=1.414', { fontPx: fontSize });
+  assert.equal(twoLineA.height, expectedLineH * 2);
+  assert.equal(twoLineB.height, expectedLineH * 2);
+  assert.equal(twoLineA.lineHeight, expectedLineH);
+});
+
+test('draw 增量逐字递增回归：逐字增加中英文与 π√ 时 measure/draw/label/overlay 高度恒定不变', () => {
+  const fontSize = 22;
+  const mock = createMockWin32DrawTextApi({ tmHeightScale: 1.28 });
+  const screenDC = 1;
+  const expectedLineH = Math.round(fontSize * 1.28) + 4;
+
+  const { native: baseNative, calls } = createDrawNativeStub();
+  const native = {
+    ...baseNative,
+    measureDrawText(opts) {
+      return measureDrawTextGDI(mock.api, screenDC, opts);
+    },
+    renderDrawOverlay(hwnd, opts) {
+      const textRasterizer = (text, rasterOpts = {}) =>
+        rasterizeDrawTextMaskGDI(mock.api, screenDC, { text, ...rasterOpts });
+      const pixels =
+        typeof opts.renderPixels === 'function' ? opts.renderPixels(textRasterizer) : opts.pixels;
+      calls.push({
+        op: 'renderDrawOverlay',
+        hwnd,
+        x: opts.x,
+        y: opts.y,
+        width: opts.width,
+        height: opts.height,
+        shapes: opts.shapes,
+        pixels,
+      });
+      return true;
+    },
+  };
+
+  const drawManager = createDrawManager({ native });
+
+  // 模拟逐字增量打字演示（覆盖纯中文 -> 空格/英文 -> 符号 = -> √ -> 数字 -> π -> 上标²）
+  const fullText = '已知 r=√2, S=πr²';
+  const prefixes = [];
+  const chars = Array.from(fullText);
+  for (let i = 1; i <= chars.length; i++) {
+    prefixes.push(chars.slice(0, i).join(''));
+  }
+
+  try {
+    let prevTextWidth = 0;
+    let firstOverlayHeight = null;
+
+    // 1. 纯 text 图形逐字增量演示
+    for (const prefix of prefixes) {
+      const mRes = drawManager.measure({ text: prefix, fontSize });
+      assert.equal(mRes.statusCode, 200);
+      assert.equal(mRes.body.height, expectedLineH, `measure("${prefix}") 高度不得跳变`);
+
+      const dRes = drawManager.draw({
+        id: 'typing_text',
+        shapes: [{ type: 'text', x: 120, y: 160, text: prefix, fontSize }],
+      });
+      assert.equal(dRes.statusCode, 200);
+      assert.equal(dRes.body.texts.length, 1);
+      const t = dRes.body.texts[0];
+      assert.equal(t.height, expectedLineH, `draw text("${prefix}") 返回高度必须恒定`);
+      assert.ok(t.width >= prevTextWidth, `增量文本宽度应单调不减 ("${prefix}": ${t.width} vs ${prevTextWidth})`);
+      prevTextWidth = t.width;
+
+      const lastRender = calls.filter((c) => c.op === 'renderDrawOverlay').slice(-1)[0];
+      if (firstOverlayHeight === null) {
+        firstOverlayHeight = lastRender.height;
+      } else {
+        assert.equal(
+          lastRender.height,
+          firstOverlayHeight,
+          `逐字增量时 overlay 总高度必须保持恒定 ("${prefix}": ${lastRender.height} vs ${firstOverlayHeight})`
+        );
+      }
+    }
+
+    // 2. rect label 自适应框逐字增量演示：框高与文字高度均恒定
+    drawManager.clear({});
+    const labelPadding = 8;
+    const expectedRectH = expectedLineH + labelPadding * 2;
+    let prevRectWidth = 0;
+    for (const prefix of prefixes) {
+      const lRes = drawManager.draw({
+        id: 'typing_label',
+        shapes: [
+          {
+            type: 'rect',
+            x: 120,
+            y: 240,
+            text: prefix,
+            padding: labelPadding,
+            fontSize,
+            fill: '#2563eb',
+          },
+        ],
+      });
+      assert.equal(lRes.statusCode, 200);
+      const lt = lRes.body.texts[0];
+      assert.equal(lt.height, expectedLineH, `label text("${prefix}") 高度必须恒定`);
+      assert.equal(lt.rect.height, expectedRectH, `label rect("${prefix}") 自适应框高必须恒定`);
+      assert.ok(lt.rect.width >= prevRectWidth, `label rect 宽度应随逐字增量单调不减`);
+      prevRectWidth = lt.rect.width;
+    }
+
+    // 3. 回退 5x7 路径同样满足同 fontSize 与逐字增量高度恒定
+    const fbHeights = new Set(prefixes.map((prefix) => measureDrawText(prefix, fontSize).height));
+    assert.equal(fbHeights.size, 1, '回退 5x7 路径逐字增量高度也应恒定不变');
   } finally {
     drawManager.dispose();
   }

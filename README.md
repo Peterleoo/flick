@@ -70,7 +70,7 @@ Windows daemon 内置轻量被控提示（全 overlay 窗口均设 `WS_EX_LAYERE
   - **若必须从截图上取点/框选，必须先换算回屏幕绝对坐标再画**：因为截图可能来自非 `(0, 0)` 窗口区域且按最长边 1280 降采样，Python helper 提供 `screenshot_to_screen(x, y, observe_result)`（及逆变换 `screen_to_screenshot`）自动按 `display.screenshot` 换算；
   - 换算公式：`screen_x = round(sourceRect.x + x / scaleX)`，`screen_y = round(sourceRect.y + y / scaleY)`。
 - **文字测宽与 label 自适应**：
-  - `POST /v1/draw/measure`：传 `{ text, fontSize? }`，走与 `renderDrawOverlay` 相同的 Windows GDI 字体与 `DrawTextW(DT_CALCRECT)` 测宽路径，返回 `{ ok: true, width, height, fontSize }`（Python helper 对应 `measure_draw(text, font_size=...)`）；
+  - `POST /v1/draw/measure`：传 `{ text, fontSize? }`，走与 `renderDrawOverlay` 相同的 Windows GDI 字体与 `DrawTextW(DT_CALCRECT | DT_SINGLELINE)` 单行测宽 + `GetTextMetricsW` 固定行高路径（同 `fontSize` 高度恒定，不随中英文/符号内容跳变），返回 `{ ok: true, width, height, fontSize }`（Python helper 对应 `measure_draw(text, font_size=...)`）；
   - `POST /v1/draw` 响应的 `texts` 数组返回本次绘制中每段文字（`text` 图形及 label 模式 `rect`）的实际像素 `width`/`height`（label `rect` 同时返回自动定框后的 `rect: { x, y, width, height }`）；
   - 需要给目标加文字标签框时，优先直接用 `rect` label 模式（传 `text` + `padding` + `fontSize`），避免手工猜框宽导致文字溢出或留白过大。
 - **分组、自动消失与数量上限**：

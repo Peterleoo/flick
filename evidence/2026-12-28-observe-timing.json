@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-28",
+  "machine": "company",
+  "task": "observe-foreground x5",
+  "median": 0.831,
+  "max": 0.841,
+  "results": [
+    {
+      "run": 1,
+      "task": "observe-foreground",
+      "sec": 0.817,
+      "ok": true,
+      "err": null
+    },
+    {
+      "run": 2,
+      "task": "observe-foreground",
+      "sec": 0.84,
+      "ok": true,
+      "err": null
+    },
+    {
+      "run": 3,
+      "task": "observe-foreground",
+      "sec": 0.831,
+      "ok": true,
+      "err": null
+    },
+    {
+      "run": 4,
+      "task": "observe-foreground",
+      "sec": 0.841,
+      "ok": true,
+      "err": null
+    },
+    {
+      "run": 5,
+      "task": "observe-foreground",
+      "sec": 0.822,
+      "ok": true,
+      "err": null
+    }
+  ],
+  "note": "low-risk evidence, no user window touched"
+}
